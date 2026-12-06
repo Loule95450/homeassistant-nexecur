@@ -3,7 +3,10 @@
 Reverse-engineered from the iOS app (bundle id ``fr.nexecur.maprotection``):
 
 * Authentication is OpenID Connect against Keycloak, realm ``nx-realm``,
-  public client ``nx-api`` (grant ``password``, then ``refresh_token``).
+  confidential client ``nx-api`` (grant ``password``, then ``refresh_token``).
+  The client requires a fixed ``client_secret`` shipped inside the app; without
+  it Keycloak answers ``unauthorized_client``. Both the iOS and Android builds
+  send the same secret, so it is baked in here as ``CLIENT_SECRET``.
 * The REST API lives at ``https://front.maprotectionmaison.fr``. Every call
   carries ``Authorization: Bearer <token>`` plus a ``phoneId`` header that
   identifies this install.
@@ -49,6 +52,9 @@ _LOGGER = logging.getLogger(__name__)
 TOKEN_URL = "https://sso.xiotnxc.com/auth/realms/nx-realm/protocol/openid-connect/token"
 API_BASE_URL = "https://front.maprotectionmaison.fr"
 CLIENT_ID = "nx-api"
+# Fixed secret of the confidential "nx-api" client, shipped in the iOS and
+# Android apps. Required: Keycloak rejects the token request without it.
+CLIENT_SECRET = "e614f1e4-959d-4d64-859b-5d420b579850"
 OAUTH_SCOPE = "offline_access"
 
 REQUEST_TIMEOUT = 30
@@ -101,7 +107,9 @@ class NexecurMaProtectionClient:
         self._password = password
         self._phone_id = phone_id
         self._site_id = site_id
-        self._client_secret = client_secret
+        # An empty secret means "use the app's built-in one"; a config override
+        # still wins.
+        self._client_secret = client_secret or CLIENT_SECRET
         self._device_name = device_name
         self._session = session
         # A session passed in belongs to Home Assistant: never close it.
@@ -178,11 +186,28 @@ class NexecurMaProtectionClient:
                     headers={"Content-Type": "application/x-www-form-urlencoded"},
                 ) as resp:
                     if resp.status in (400, 401, 403):
-                        # Credentials or refresh token rejected. Never keep the
-                        # body: it can echo the submitted password.
-                        resp.release()
+                        # Credentials, client or refresh token rejected. Read
+                        # only Keycloak's error fields (never the whole body,
+                        # which could echo the form): "unauthorized_client" means
+                        # a wrong client/secret, "invalid_grant" wrong password.
+                        detail = ""
+                        try:
+                            err_body = await resp.json(content_type=None)
+                            detail = (
+                                err_body.get("error_description")
+                                or err_body.get("error")
+                                or ""
+                            )
+                        except (ValueError, AttributeError):
+                            detail = ""
+                        _LOGGER.debug(
+                            "Ma Protection auth rejected: HTTP %s %s",
+                            resp.status,
+                            detail,
+                        )
                         raise NexecurAuthError(
                             f"Authentication rejected (HTTP {resp.status})"
+                            + (f": {detail}" if detail else "")
                         )
                     if resp.status < 200 or resp.status >= 300:
                         resp.release()
@@ -237,13 +262,27 @@ class NexecurMaProtectionClient:
                     method, url, json=json, headers=headers
                 ) as resp:
                     if resp.status in (401, 403):
-                        # Token went stale between refreshes: drop it so the next
-                        # call re-authenticates, and report an auth error once.
-                        resp.release()
+                        # Either the token went stale (re-auth next call) or the
+                        # phone is not yet authorized for this account. Log the
+                        # short error body so the device-authorization gate, if
+                        # any, is visible in the logs.
+                        body = (await resp.text())[:300]
                         self._access_token = ""
+                        _LOGGER.debug(
+                            "Ma Protection %s rejected (HTTP %s): %s",
+                            path,
+                            resp.status,
+                            body,
+                        )
                         raise NexecurAuthError(f"{path} rejected the session")
                     if resp.status < 200 or resp.status >= 300:
-                        resp.release()
+                        body = (await resp.text())[:300]
+                        _LOGGER.debug(
+                            "Ma Protection %s failed (HTTP %s): %s",
+                            path,
+                            resp.status,
+                            body,
+                        )
                         raise NexecurConnectionError(f"HTTP {resp.status} from {path}")
                     return await resp.json(content_type=None)
         except TimeoutError as err:

@@ -13,6 +13,7 @@ sys.path.insert(
 from alarm_mapping import maprotection_panel_state  # noqa: E402
 from nexecur_api_maprotection import (  # noqa: E402
     ARM_MODE_TO_STATE,
+    BRANDING,
     CLIENT_SECRET,
     NexecurMaProtectionClient,
     SITE_STATE_NIGHT,
@@ -129,6 +130,8 @@ async def test_get_status_reads_configured_site():
     assert method == "GET" and url.endswith("/sites")
     assert headers["phoneId"] == "phone123"
     assert headers["Authorization"] == "Bearer AT"
+    # White-label brand header the backend requires.
+    assert headers["branding"] == BRANDING
     # The app also sends phoneId as a query param on the site list.
     assert params == {"phoneId": "phone123"}
 

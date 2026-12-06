@@ -1,0 +1,45 @@
+name: Rapport de bug
+description: Signaler un problème avec l'intégration
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: app
+    attributes:
+      label: Application concernée
+      options:
+        - Mon Nexecur (Videofied)
+        - Nexecur Protection (Hikvision AX PRO)
+        - Ma Protection Maison
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version de l'intégration
+      placeholder: "ex : 5.1.2"
+    validations:
+      required: true
+  - type: input
+    id: ha_version
+    attributes:
+      label: Version de Home Assistant
+      placeholder: "ex : 2026.12.0"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Ce qui se passe, et ce que vous attendiez.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Étapes pour reproduire
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs de débogage
+      description: "Logs de custom_components.nexecur. ⚠️ Retirez identifiants, jetons et numéros de site/téléphone."
+      render: text

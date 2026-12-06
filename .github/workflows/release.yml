@@ -11,7 +11,7 @@ jobs:
   zip:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # HACS unpacks the zip straight into custom_components/nexecur, so the files sit at the zip root.
       - name: Build nexecur.zip
         run: cd custom_components/nexecur && zip -r "$GITHUB_WORKSPACE/nexecur.zip" . -x '*__pycache__*'

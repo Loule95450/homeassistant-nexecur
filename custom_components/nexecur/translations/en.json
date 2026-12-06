@@ -72,10 +72,14 @@
           "arm_code": "Arm code (optional)"
         },
         "data_description": {
-          "client_secret": "Leave empty: the \"nx-api\" client is public in most cases.",
+          "client_secret": "Leave empty: the app's built-in secret is used automatically.",
           "disarm_code": "Once set, this code cannot be changed or removed without deleting the integration.",
           "arm_code": "This code can be added or changed anytime via the options."
         }
+      },
+      "maprotection_authorize": {
+        "title": "Ma Protection Maison - Authorise this device",
+        "description": "Home Assistant must be authorised on your account. An SMS was sent to {num_tel}. Follow it to authorise this device, then click Submit."
       },
       "maprotection_site": {
         "title": "Ma Protection Maison - Site",
@@ -93,7 +97,8 @@
       "unknown_account": "This account is unknown to the Hikvision cloud. If you use the “Mon Nexecur” app, go back and pick the Videofied version.",
       "account_locked": "The Nexecur account is temporarily locked. Wait before trying again.",
       "service_unavailable": "The Nexecur service or the panel is unavailable. Try again later.",
-      "no_sites": "No site is associated with this account."
+      "no_sites": "No site is associated with this account.",
+      "device_pending": "This device is not authorised yet. Follow the SMS you received, then try again."
     },
     "abort": {
       "reauth_successful": "Home Assistant is now authorised on your Nexecur account."

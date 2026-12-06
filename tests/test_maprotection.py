@@ -13,6 +13,7 @@ sys.path.insert(
 from alarm_mapping import maprotection_panel_state  # noqa: E402
 from nexecur_api_maprotection import (  # noqa: E402
     ARM_MODE_TO_STATE,
+    CLIENT_SECRET,
     NexecurMaProtectionClient,
     SITE_STATE_NIGHT,
     SITE_STATE_OFF,
@@ -94,17 +95,17 @@ def test_arm_mode_to_state():
     assert ARM_MODE_TO_STATE["home"] == SITE_STATE_NIGHT
 
 
-async def test_login_stores_tokens_and_secret_omitted():
+async def test_login_sends_builtin_client_secret():
     session = _FakeSession()
     client = _client(session, site_id="SITE_A")
     await client.async_login()
     assert client.token == "AT"
     assert client.refresh_token == "RT2"
-    # Public client: no client_secret sent.
+    # Confidential client: the built-in secret is sent when none is configured.
     body = session.calls[-1][2]
     assert body["grant_type"] == "password"
     assert body["client_id"] == "nx-api"
-    assert "client_secret" not in body
+    assert body["client_secret"] == CLIENT_SECRET
 
 
 async def test_login_includes_client_secret_when_set():

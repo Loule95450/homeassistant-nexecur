@@ -268,7 +268,11 @@ class NexecurMaProtectionClient:
         }
 
     async def _request(
-        self, method: str, path: str, json: Optional[Any] = None
+        self,
+        method: str,
+        path: str,
+        json: Optional[Any] = None,
+        params: Optional[Dict[str, str]] = None,
     ) -> Any:
         await self._ensure_token()
         session = await self._session_ensure()
@@ -279,7 +283,7 @@ class NexecurMaProtectionClient:
         try:
             async with asyncio.timeout(REQUEST_TIMEOUT):
                 async with session.request(
-                    method, url, json=json, headers=headers
+                    method, url, json=json, params=params, headers=headers
                 ) as resp:
                     if resp.status in (401, 403):
                         # Either the token went stale (re-auth next call) or the
@@ -314,7 +318,11 @@ class NexecurMaProtectionClient:
 
     async def async_get_sites(self) -> List[Dict[str, Any]]:
         """Return the sites the account can access."""
-        data = await self._request("GET", "/sites")
+        # The app passes phoneId as a query param here (not just the header);
+        # the backend filters the site list by it.
+        data = await self._request(
+            "GET", "/sites", params={"phoneId": self._phone_id}
+        )
         return data if isinstance(data, list) else []
 
     def _site_from_list(self, sites: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -348,7 +356,7 @@ class NexecurMaProtectionClient:
             raise ValueError(f"Unsupported site state: {state}")
         async with self._command_lock:
             await self._request(
-                "PUT", f"/sites/{self._site_id}/state", json={"siteState": state}
+                "PUT", f"/sites/{self._site_id}/state", json={"position": state}
             )
 
     async def async_set_armed(self, armed: bool) -> None:

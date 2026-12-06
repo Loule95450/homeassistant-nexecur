@@ -128,10 +128,14 @@ async def test_get_status_reads_configured_site():
     assert state.panel_sp2_available is True
     method, url, _, headers, params = session.calls[-1]
     assert method == "GET" and url.endswith("/sites")
+    # API host the apps actually use (not front.maprotectionmaison.fr).
+    assert url.startswith("https://web.maprotectionmaison.fr/")
     assert headers["phoneId"] == "phone123"
     assert headers["Authorization"] == "Bearer AT"
     # White-label brand header the backend requires.
     assert headers["branding"] == BRANDING
+    # Device id header the apps send on every call.
+    assert headers["telId"] == "phone123"
     # The app also sends phoneId as a query param on the site list.
     assert params == {"phoneId": "phone123"}
 

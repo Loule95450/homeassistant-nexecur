@@ -206,6 +206,9 @@ reload the integration.
 The details of each version are on the
 [Releases](https://github.com/Loule95450/homeassistant-nexecur/releases) page.
 
+- **5.1.4** — Ma Protection Maison: fixed the server address. Calls went to the
+  wrong host, which stopped the authorisation SMS from being sent and left
+  sign-in stuck on "service unavailable".
 - **5.1.3** — Ma Protection Maison: sends the brand header the backend expects,
   which fixes the "service unavailable" right after sign-in.
 - **5.1.2** — Ma Protection Maison: fixed sign-in, SMS authorisation (2FA), and

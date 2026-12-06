@@ -56,6 +56,9 @@ CLIENT_ID = "nx-api"
 # Android apps. Required: Keycloak rejects the token request without it.
 CLIENT_SECRET = "e614f1e4-959d-4d64-859b-5d420b579850"
 OAUTH_SCOPE = "offline_access"
+# White-label brand sent on every API call (the apps are Crédit Agricole /
+# "productionCa" builds). The backend rejects calls without it.
+BRANDING = "CA"
 
 REQUEST_TIMEOUT = 30
 # Refresh the access token this many seconds before it actually expires.
@@ -259,6 +262,7 @@ class NexecurMaProtectionClient:
     def _headers(self) -> Dict[str, str]:
         return {
             "Authorization": f"Bearer {self._access_token}",
+            "branding": BRANDING,
             "phoneId": self._phone_id,
             "platform": "CLIENT_IOS",
             "device_model": self._device_name,
@@ -478,6 +482,7 @@ __all__ = [
     "NexecurError",
     "NexecurDeviceNotAuthorizedError",
     "CLIENT_SECRET",
+    "BRANDING",
     "PHONE_AUTH_PATH",
     "ARM_MODE_TO_STATE",
     "STATE_TO_STATUS",

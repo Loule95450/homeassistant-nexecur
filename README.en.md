@@ -206,6 +206,8 @@ reload the integration.
 The details of each version are on the
 [Releases](https://github.com/Loule95450/homeassistant-nexecur/releases) page.
 
+- **5.1.3** — Ma Protection Maison: sends the brand header the backend expects,
+  which fixes the "service unavailable" right after sign-in.
 - **5.1.2** — Ma Protection Maison: fixed sign-in, SMS authorisation (2FA), and
   more reliable arm / disarm commands.
 - **5.1.0** — Added support for **Ma Protection Maison** (3rd app).

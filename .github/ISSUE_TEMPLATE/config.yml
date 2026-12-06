@@ -1,1 +1,8 @@
 blank_issues_enabled: false
+contact_links:
+  - name: Questions et entraide
+    url: https://github.com/Loule95450/homeassistant-nexecur/discussions
+    about: Posez vos questions dans les Discussions plutôt qu'en issue.
+  - name: Communauté Home Assistant
+    url: https://community.home-assistant.io/
+    about: Forum général Home Assistant (configuration, automatisations).

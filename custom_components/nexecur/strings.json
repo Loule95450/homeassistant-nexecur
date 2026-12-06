@@ -72,10 +72,14 @@
           "arm_code": "Code d'activation (facultatif)"
         },
         "data_description": {
-          "client_secret": "Laissez vide : le client « nx-api » est public dans la plupart des cas.",
+          "client_secret": "Laissez vide : le secret intégré à l'application est utilisé automatiquement.",
           "disarm_code": "Une fois défini, ce code ne pourra plus être modifié ou supprimé sans supprimer l'intégration.",
           "arm_code": "Ce code peut être ajouté ou modifié à tout moment via les options."
         }
+      },
+      "maprotection_authorize": {
+        "title": "Ma Protection Maison - Autoriser cet appareil",
+        "description": "Home Assistant doit être autorisé sur votre compte. Un SMS a été envoyé au {num_tel}. Suivez-le pour autoriser cet appareil, puis cliquez sur Valider."
       },
       "maprotection_site": {
         "title": "Ma Protection Maison - Site",
@@ -93,7 +97,8 @@
       "unknown_account": "Ce compte est inconnu du cloud Hikvision. Si vous utilisez l'application « Mon Nexecur », revenez en arrière et choisissez la version Videofied.",
       "account_locked": "Le compte Nexecur est temporairement verrouillé. Patientez avant de réessayer.",
       "service_unavailable": "Le service Nexecur ou la centrale est indisponible. Réessayez plus tard.",
-      "no_sites": "Aucun site n'est associé à ce compte."
+      "no_sites": "Aucun site n'est associé à ce compte.",
+      "device_pending": "Cet appareil n'est pas encore autorisé. Suivez le SMS reçu, puis réessayez."
     },
     "abort": {
       "reauth_successful": "Home Assistant est maintenant autorisé sur votre compte Nexecur."

@@ -88,6 +88,26 @@ CAMERA_SUBTYPES = {"cameraHd", "cameraSd"}
 RESOLUTION_HD = "highDefinition"
 RESOLUTION_SD = "standardDefinition"
 
+# Device-authorization ("whitelist") endpoint. A new phoneId must be authorized
+# before the account can be used: the backend answers 200 (New: an SMS is sent),
+# 201 (Pending: still waiting) or 204 (Authorized). Approval happens out of band
+# (the user follows the SMS), there is no code to submit back. Request body is
+# {phoneId, modele, phoneName}; the 200/201 body carries {numTel}.
+PHONE_AUTH_PATH = "/phone-authorization/ask-authorization"
+
+
+class NexecurDeviceNotAuthorizedError(NexecurError):
+    """This phoneId is not authorized yet; the user must approve it by SMS."""
+
+    def __init__(self, num_tel: str = "", pending: bool = False) -> None:
+        self.num_tel = num_tel
+        self.pending = pending
+        super().__init__(
+            "Device not authorized"
+            + (" (pending)" if pending else "")
+            + (f"; SMS sent to {num_tel}" if num_tel else "")
+        )
+
 
 class NexecurMaProtectionClient:
     """Minimal async client: authenticate, read site state, change it."""
@@ -397,10 +417,60 @@ class NexecurMaProtectionClient:
         except (AttributeError, TypeError, ValueError):
             return None
 
+    async def async_request_device_authorization(self) -> None:
+        """Make sure this phoneId is authorized for the account.
+
+        Returns normally when the device is authorized (HTTP 204). Otherwise
+        raises NexecurDeviceNotAuthorizedError: the backend has sent (New, 200)
+        or is still waiting on (Pending, 201) an out-of-band SMS approval.
+        """
+        await self._ensure_token()
+        session = await self._session_ensure()
+        url = API_BASE_URL + PHONE_AUTH_PATH
+        body = {
+            "phoneId": self._phone_id,
+            "modele": self._device_name,
+            "phoneName": self._device_name,
+        }
+        headers = self._headers()
+        headers["Content-Type"] = "application/json"
+        try:
+            async with asyncio.timeout(REQUEST_TIMEOUT):
+                async with session.post(url, json=body, headers=headers) as resp:
+                    if resp.status == 204:
+                        return
+                    if resp.status in (200, 201):
+                        num_tel = ""
+                        try:
+                            data = await resp.json(content_type=None)
+                            num_tel = (data or {}).get("numTel", "") or ""
+                        except (ValueError, AttributeError):
+                            num_tel = ""
+                        raise NexecurDeviceNotAuthorizedError(
+                            num_tel, pending=resp.status == 201
+                        )
+                    if resp.status in (401, 403):
+                        resp.release()
+                        self._access_token = ""
+                        raise NexecurAuthError("Device authorization rejected the session")
+                    resp.release()
+                    raise NexecurConnectionError(
+                        f"HTTP {resp.status} from {PHONE_AUTH_PATH}"
+                    )
+        except TimeoutError as err:
+            raise NexecurConnectionError("Timeout while authorizing device") from err
+        except ClientError as err:
+            raise NexecurConnectionError(
+                "Connection failed while authorizing device"
+            ) from err
+
 
 __all__ = [
     "NexecurMaProtectionClient",
     "NexecurError",
+    "NexecurDeviceNotAuthorizedError",
+    "CLIENT_SECRET",
+    "PHONE_AUTH_PATH",
     "ARM_MODE_TO_STATE",
     "STATE_TO_STATUS",
     "SITE_STATE_TOTAL",

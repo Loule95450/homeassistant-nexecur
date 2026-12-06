@@ -60,8 +60,8 @@ class _FakeSession:
             "refresh_token": "RT2",
         }
 
-    def request(self, method, url, json=None, headers=None):
-        self.calls.append((method, url, json, headers))
+    def request(self, method, url, json=None, params=None, headers=None):
+        self.calls.append((method, url, json, headers, params))
         return _FakeResponse(self._request_status, self._request_payload)
 
     def post(self, url, data=None, headers=None):
@@ -125,10 +125,12 @@ async def test_get_status_reads_configured_site():
     state = await client.async_get_status()
     assert state.status == 3  # NIGHT
     assert state.panel_sp2_available is True
-    method, url, _, headers = session.calls[-1]
+    method, url, _, headers, params = session.calls[-1]
     assert method == "GET" and url.endswith("/sites")
     assert headers["phoneId"] == "phone123"
     assert headers["Authorization"] == "Bearer AT"
+    # The app also sends phoneId as a query param on the site list.
+    assert params == {"phoneId": "phone123"}
 
 
 async def test_get_status_missing_site_raises():
@@ -147,13 +149,13 @@ async def test_set_site_state_puts_expected_body():
     client._access_expiry = time.monotonic() + 1000
 
     await client.async_set_site_state(SITE_STATE_NIGHT)
-    method, url, body, _ = session.calls[-1]
+    method, url, body, _, _ = session.calls[-1]
     assert method == "PUT"
     assert url.endswith("/sites/SITE_A/state")
-    assert body == {"siteState": "NIGHT"}
+    assert body == {"position": "NIGHT"}
 
     await client.async_set_armed(False)
-    assert session.calls[-1][2] == {"siteState": SITE_STATE_OFF}
+    assert session.calls[-1][2] == {"position": SITE_STATE_OFF}
 
 
 async def test_set_site_state_rejects_unknown_value():

@@ -290,3 +290,49 @@ async def test_fetch_bytes_returns_image():
     client._access_expiry = time.monotonic() + 1000
     out = await client.async_fetch_bytes("http://preview")
     assert out == b"JPEGBYTES"
+
+
+# --- device authorization (2FA) -------------------------------------------
+from nexecur_api_maprotection import NexecurDeviceNotAuthorizedError  # noqa: E402
+
+
+class _PhoneAuthSession(_FakeSession):
+    def __init__(self, status, payload=None):
+        super().__init__()
+        self._auth_status = status
+        self._auth_payload = payload or {}
+
+    def post(self, url, json=None, data=None, headers=None):
+        self.calls.append(("POST", url, json, headers))
+        return _FakeResponse(self._auth_status, self._auth_payload)
+
+
+def _authed_client(session):
+    client = _client(session, site_id="SITE_A")
+    client._access_token = "AT"
+    client._access_expiry = time.monotonic() + 1000
+    return client
+
+
+async def test_device_authorization_ok_on_204():
+    session = _PhoneAuthSession(204)
+    client = _authed_client(session)
+    await client.async_request_device_authorization()  # authorized: no raise
+    method, url, body, _ = session.calls[-1]
+    assert method == "POST" and url.endswith("/phone-authorization/ask-authorization")
+    assert set(body) == {"phoneId", "modele", "phoneName"}
+
+
+async def test_device_authorization_new_on_200():
+    client = _authed_client(_PhoneAuthSession(200, {"numTel": "06****89"}))
+    with pytest.raises(NexecurDeviceNotAuthorizedError) as exc:
+        await client.async_request_device_authorization()
+    assert exc.value.num_tel == "06****89"
+    assert exc.value.pending is False
+
+
+async def test_device_authorization_pending_on_201():
+    client = _authed_client(_PhoneAuthSession(201, {"numTel": "06****89"}))
+    with pytest.raises(NexecurDeviceNotAuthorizedError) as exc:
+        await client.async_request_device_authorization()
+    assert exc.value.pending is True

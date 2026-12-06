@@ -3,7 +3,10 @@
 Reverse-engineered from the iOS app (bundle id ``fr.nexecur.maprotection``):
 
 * Authentication is OpenID Connect against Keycloak, realm ``nx-realm``,
-  public client ``nx-api`` (grant ``password``, then ``refresh_token``).
+  confidential client ``nx-api`` (grant ``password``, then ``refresh_token``).
+  The client requires a fixed ``client_secret`` shipped inside the app; without
+  it Keycloak answers ``unauthorized_client``. Both the iOS and Android builds
+  send the same secret, so it is baked in here as ``CLIENT_SECRET``.
 * The REST API lives at ``https://front.maprotectionmaison.fr``. Every call
   carries ``Authorization: Bearer <token>`` plus a ``phoneId`` header that
   identifies this install.
@@ -49,6 +52,9 @@ _LOGGER = logging.getLogger(__name__)
 TOKEN_URL = "https://sso.xiotnxc.com/auth/realms/nx-realm/protocol/openid-connect/token"
 API_BASE_URL = "https://front.maprotectionmaison.fr"
 CLIENT_ID = "nx-api"
+# Fixed secret of the confidential "nx-api" client, shipped in the iOS and
+# Android apps. Required: Keycloak rejects the token request without it.
+CLIENT_SECRET = "e614f1e4-959d-4d64-859b-5d420b579850"
 OAUTH_SCOPE = "offline_access"
 
 REQUEST_TIMEOUT = 30
@@ -82,6 +88,26 @@ CAMERA_SUBTYPES = {"cameraHd", "cameraSd"}
 RESOLUTION_HD = "highDefinition"
 RESOLUTION_SD = "standardDefinition"
 
+# Device-authorization ("whitelist") endpoint. A new phoneId must be authorized
+# before the account can be used: the backend answers 200 (New: an SMS is sent),
+# 201 (Pending: still waiting) or 204 (Authorized). Approval happens out of band
+# (the user follows the SMS), there is no code to submit back. Request body is
+# {phoneId, modele, phoneName}; the 200/201 body carries {numTel}.
+PHONE_AUTH_PATH = "/phone-authorization/ask-authorization"
+
+
+class NexecurDeviceNotAuthorizedError(NexecurError):
+    """This phoneId is not authorized yet; the user must approve it by SMS."""
+
+    def __init__(self, num_tel: str = "", pending: bool = False) -> None:
+        self.num_tel = num_tel
+        self.pending = pending
+        super().__init__(
+            "Device not authorized"
+            + (" (pending)" if pending else "")
+            + (f"; SMS sent to {num_tel}" if num_tel else "")
+        )
+
 
 class NexecurMaProtectionClient:
     """Minimal async client: authenticate, read site state, change it."""
@@ -101,7 +127,9 @@ class NexecurMaProtectionClient:
         self._password = password
         self._phone_id = phone_id
         self._site_id = site_id
-        self._client_secret = client_secret
+        # An empty secret means "use the app's built-in one"; a config override
+        # still wins.
+        self._client_secret = client_secret or CLIENT_SECRET
         self._device_name = device_name
         self._session = session
         # A session passed in belongs to Home Assistant: never close it.
@@ -178,11 +206,28 @@ class NexecurMaProtectionClient:
                     headers={"Content-Type": "application/x-www-form-urlencoded"},
                 ) as resp:
                     if resp.status in (400, 401, 403):
-                        # Credentials or refresh token rejected. Never keep the
-                        # body: it can echo the submitted password.
-                        resp.release()
+                        # Credentials, client or refresh token rejected. Read
+                        # only Keycloak's error fields (never the whole body,
+                        # which could echo the form): "unauthorized_client" means
+                        # a wrong client/secret, "invalid_grant" wrong password.
+                        detail = ""
+                        try:
+                            err_body = await resp.json(content_type=None)
+                            detail = (
+                                err_body.get("error_description")
+                                or err_body.get("error")
+                                or ""
+                            )
+                        except (ValueError, AttributeError):
+                            detail = ""
+                        _LOGGER.debug(
+                            "Ma Protection auth rejected: HTTP %s %s",
+                            resp.status,
+                            detail,
+                        )
                         raise NexecurAuthError(
                             f"Authentication rejected (HTTP {resp.status})"
+                            + (f": {detail}" if detail else "")
                         )
                     if resp.status < 200 or resp.status >= 300:
                         resp.release()
@@ -223,7 +268,11 @@ class NexecurMaProtectionClient:
         }
 
     async def _request(
-        self, method: str, path: str, json: Optional[Any] = None
+        self,
+        method: str,
+        path: str,
+        json: Optional[Any] = None,
+        params: Optional[Dict[str, str]] = None,
     ) -> Any:
         await self._ensure_token()
         session = await self._session_ensure()
@@ -234,16 +283,30 @@ class NexecurMaProtectionClient:
         try:
             async with asyncio.timeout(REQUEST_TIMEOUT):
                 async with session.request(
-                    method, url, json=json, headers=headers
+                    method, url, json=json, params=params, headers=headers
                 ) as resp:
                     if resp.status in (401, 403):
-                        # Token went stale between refreshes: drop it so the next
-                        # call re-authenticates, and report an auth error once.
-                        resp.release()
+                        # Either the token went stale (re-auth next call) or the
+                        # phone is not yet authorized for this account. Log the
+                        # short error body so the device-authorization gate, if
+                        # any, is visible in the logs.
+                        body = (await resp.text())[:300]
                         self._access_token = ""
+                        _LOGGER.debug(
+                            "Ma Protection %s rejected (HTTP %s): %s",
+                            path,
+                            resp.status,
+                            body,
+                        )
                         raise NexecurAuthError(f"{path} rejected the session")
                     if resp.status < 200 or resp.status >= 300:
-                        resp.release()
+                        body = (await resp.text())[:300]
+                        _LOGGER.debug(
+                            "Ma Protection %s failed (HTTP %s): %s",
+                            path,
+                            resp.status,
+                            body,
+                        )
                         raise NexecurConnectionError(f"HTTP {resp.status} from {path}")
                     return await resp.json(content_type=None)
         except TimeoutError as err:
@@ -255,7 +318,11 @@ class NexecurMaProtectionClient:
 
     async def async_get_sites(self) -> List[Dict[str, Any]]:
         """Return the sites the account can access."""
-        data = await self._request("GET", "/sites")
+        # The app passes phoneId as a query param here (not just the header);
+        # the backend filters the site list by it.
+        data = await self._request(
+            "GET", "/sites", params={"phoneId": self._phone_id}
+        )
         return data if isinstance(data, list) else []
 
     def _site_from_list(self, sites: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -289,7 +356,7 @@ class NexecurMaProtectionClient:
             raise ValueError(f"Unsupported site state: {state}")
         async with self._command_lock:
             await self._request(
-                "PUT", f"/sites/{self._site_id}/state", json={"siteState": state}
+                "PUT", f"/sites/{self._site_id}/state", json={"position": state}
             )
 
     async def async_set_armed(self, armed: bool) -> None:
@@ -358,10 +425,60 @@ class NexecurMaProtectionClient:
         except (AttributeError, TypeError, ValueError):
             return None
 
+    async def async_request_device_authorization(self) -> None:
+        """Make sure this phoneId is authorized for the account.
+
+        Returns normally when the device is authorized (HTTP 204). Otherwise
+        raises NexecurDeviceNotAuthorizedError: the backend has sent (New, 200)
+        or is still waiting on (Pending, 201) an out-of-band SMS approval.
+        """
+        await self._ensure_token()
+        session = await self._session_ensure()
+        url = API_BASE_URL + PHONE_AUTH_PATH
+        body = {
+            "phoneId": self._phone_id,
+            "modele": self._device_name,
+            "phoneName": self._device_name,
+        }
+        headers = self._headers()
+        headers["Content-Type"] = "application/json"
+        try:
+            async with asyncio.timeout(REQUEST_TIMEOUT):
+                async with session.post(url, json=body, headers=headers) as resp:
+                    if resp.status == 204:
+                        return
+                    if resp.status in (200, 201):
+                        num_tel = ""
+                        try:
+                            data = await resp.json(content_type=None)
+                            num_tel = (data or {}).get("numTel", "") or ""
+                        except (ValueError, AttributeError):
+                            num_tel = ""
+                        raise NexecurDeviceNotAuthorizedError(
+                            num_tel, pending=resp.status == 201
+                        )
+                    if resp.status in (401, 403):
+                        resp.release()
+                        self._access_token = ""
+                        raise NexecurAuthError("Device authorization rejected the session")
+                    resp.release()
+                    raise NexecurConnectionError(
+                        f"HTTP {resp.status} from {PHONE_AUTH_PATH}"
+                    )
+        except TimeoutError as err:
+            raise NexecurConnectionError("Timeout while authorizing device") from err
+        except ClientError as err:
+            raise NexecurConnectionError(
+                "Connection failed while authorizing device"
+            ) from err
+
 
 __all__ = [
     "NexecurMaProtectionClient",
     "NexecurError",
+    "NexecurDeviceNotAuthorizedError",
+    "CLIENT_SECRET",
+    "PHONE_AUTH_PATH",
     "ARM_MODE_TO_STATE",
     "STATE_TO_STATUS",
     "SITE_STATE_TOTAL",

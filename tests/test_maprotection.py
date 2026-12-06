@@ -13,6 +13,7 @@ sys.path.insert(
 from alarm_mapping import maprotection_panel_state  # noqa: E402
 from nexecur_api_maprotection import (  # noqa: E402
     ARM_MODE_TO_STATE,
+    CLIENT_SECRET,
     NexecurMaProtectionClient,
     SITE_STATE_NIGHT,
     SITE_STATE_OFF,
@@ -59,8 +60,8 @@ class _FakeSession:
             "refresh_token": "RT2",
         }
 
-    def request(self, method, url, json=None, headers=None):
-        self.calls.append((method, url, json, headers))
+    def request(self, method, url, json=None, params=None, headers=None):
+        self.calls.append((method, url, json, headers, params))
         return _FakeResponse(self._request_status, self._request_payload)
 
     def post(self, url, data=None, headers=None):
@@ -94,17 +95,17 @@ def test_arm_mode_to_state():
     assert ARM_MODE_TO_STATE["home"] == SITE_STATE_NIGHT
 
 
-async def test_login_stores_tokens_and_secret_omitted():
+async def test_login_sends_builtin_client_secret():
     session = _FakeSession()
     client = _client(session, site_id="SITE_A")
     await client.async_login()
     assert client.token == "AT"
     assert client.refresh_token == "RT2"
-    # Public client: no client_secret sent.
+    # Confidential client: the built-in secret is sent when none is configured.
     body = session.calls[-1][2]
     assert body["grant_type"] == "password"
     assert body["client_id"] == "nx-api"
-    assert "client_secret" not in body
+    assert body["client_secret"] == CLIENT_SECRET
 
 
 async def test_login_includes_client_secret_when_set():
@@ -124,10 +125,12 @@ async def test_get_status_reads_configured_site():
     state = await client.async_get_status()
     assert state.status == 3  # NIGHT
     assert state.panel_sp2_available is True
-    method, url, _, headers = session.calls[-1]
+    method, url, _, headers, params = session.calls[-1]
     assert method == "GET" and url.endswith("/sites")
     assert headers["phoneId"] == "phone123"
     assert headers["Authorization"] == "Bearer AT"
+    # The app also sends phoneId as a query param on the site list.
+    assert params == {"phoneId": "phone123"}
 
 
 async def test_get_status_missing_site_raises():
@@ -146,13 +149,13 @@ async def test_set_site_state_puts_expected_body():
     client._access_expiry = time.monotonic() + 1000
 
     await client.async_set_site_state(SITE_STATE_NIGHT)
-    method, url, body, _ = session.calls[-1]
+    method, url, body, _, _ = session.calls[-1]
     assert method == "PUT"
     assert url.endswith("/sites/SITE_A/state")
-    assert body == {"siteState": "NIGHT"}
+    assert body == {"position": "NIGHT"}
 
     await client.async_set_armed(False)
-    assert session.calls[-1][2] == {"siteState": SITE_STATE_OFF}
+    assert session.calls[-1][2] == {"position": SITE_STATE_OFF}
 
 
 async def test_set_site_state_rejects_unknown_value():
@@ -289,3 +292,49 @@ async def test_fetch_bytes_returns_image():
     client._access_expiry = time.monotonic() + 1000
     out = await client.async_fetch_bytes("http://preview")
     assert out == b"JPEGBYTES"
+
+
+# --- device authorization (2FA) -------------------------------------------
+from nexecur_api_maprotection import NexecurDeviceNotAuthorizedError  # noqa: E402
+
+
+class _PhoneAuthSession(_FakeSession):
+    def __init__(self, status, payload=None):
+        super().__init__()
+        self._auth_status = status
+        self._auth_payload = payload or {}
+
+    def post(self, url, json=None, data=None, headers=None):
+        self.calls.append(("POST", url, json, headers))
+        return _FakeResponse(self._auth_status, self._auth_payload)
+
+
+def _authed_client(session):
+    client = _client(session, site_id="SITE_A")
+    client._access_token = "AT"
+    client._access_expiry = time.monotonic() + 1000
+    return client
+
+
+async def test_device_authorization_ok_on_204():
+    session = _PhoneAuthSession(204)
+    client = _authed_client(session)
+    await client.async_request_device_authorization()  # authorized: no raise
+    method, url, body, _ = session.calls[-1]
+    assert method == "POST" and url.endswith("/phone-authorization/ask-authorization")
+    assert set(body) == {"phoneId", "modele", "phoneName"}
+
+
+async def test_device_authorization_new_on_200():
+    client = _authed_client(_PhoneAuthSession(200, {"numTel": "06****89"}))
+    with pytest.raises(NexecurDeviceNotAuthorizedError) as exc:
+        await client.async_request_device_authorization()
+    assert exc.value.num_tel == "06****89"
+    assert exc.value.pending is False
+
+
+async def test_device_authorization_pending_on_201():
+    client = _authed_client(_PhoneAuthSession(201, {"numTel": "06****89"}))
+    with pytest.raises(NexecurDeviceNotAuthorizedError) as exc:
+        await client.async_request_device_authorization()
+    assert exc.value.pending is True

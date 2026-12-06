@@ -44,7 +44,10 @@ from .nexecur_api import (
     NexecurError,
     NexecurUnavailableError,
 )
-from .nexecur_api_maprotection import NexecurMaProtectionClient
+from .nexecur_api_maprotection import (
+    NexecurMaProtectionClient,
+    NexecurDeviceNotAuthorizedError,
+)
 
 # Masked input: secrets must not show in clear text while typed or in screenshots.
 SECRET = selector.TextSelector(
@@ -176,6 +179,7 @@ class NexecurConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._login_method: str = ""
         self._data: dict = {}
         self._sites: dict = {}
+        self._auth_num_tel: str = ""
 
     async def async_step_user(self, user_input=None):
         """Step 1: Choose alarm version."""
@@ -371,19 +375,30 @@ class NexecurConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Step 2c: Configure a Ma Protection account."""
         errors = {}
         if user_input is not None:
-            # One stable phoneId per install, generated once.
-            phone_id = self._data.get(CONF_PHONE_ID) or uuid.uuid4().hex
-            client = NexecurMaProtectionClient(
-                username=user_input[CONF_USERNAME],
-                password=user_input[CONF_PASSWORD],
-                phone_id=phone_id,
-                client_secret=user_input.get(CONF_CLIENT_SECRET, ""),
-                device_name=user_input.get(CONF_DEVICE_NAME, "Home Assistant"),
-                session=async_get_clientsession(self.hass),
+            # Keep the credentials and the generated (stable) phoneId so the
+            # device-authorization retry step can reconnect without re-asking.
+            self._data.update(
+                {
+                    CONF_USERNAME: user_input[CONF_USERNAME],
+                    CONF_PASSWORD: user_input[CONF_PASSWORD],
+                    CONF_ACCOUNT: user_input[CONF_USERNAME],
+                    CONF_CLIENT_SECRET: user_input.get(CONF_CLIENT_SECRET, ""),
+                    CONF_DEVICE_NAME: user_input.get(
+                        CONF_DEVICE_NAME, "Home Assistant"
+                    ),
+                    CONF_PHONE_ID: self._data.get(CONF_PHONE_ID) or uuid.uuid4().hex,
+                }
             )
+            if user_input.get(CONF_DISARM_CODE):
+                self._data[CONF_DISARM_CODE] = user_input[CONF_DISARM_CODE]
+            if user_input.get(CONF_ARM_CODE):
+                self._data[CONF_ARM_CODE] = user_input[CONF_ARM_CODE]
+
             try:
-                await client.async_login()
-                sites = await client.async_get_sites()
+                sites = await self._maprotection_connect()
+            except NexecurDeviceNotAuthorizedError as err:
+                self._auth_num_tel = err.num_tel
+                return await self.async_step_maprotection_authorize()
             except NexecurAuthError:
                 errors["base"] = "auth"
             except NexecurError:
@@ -391,44 +406,81 @@ class NexecurConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except Exception:
                 errors["base"] = "unknown"
             else:
-                if not sites:
-                    errors["base"] = "no_sites"
-                else:
-                    # Keep the credentials, the generated phoneId and the fresh
-                    # refresh token so the entry survives restarts.
-                    self._data.update(
-                        {
-                            CONF_USERNAME: user_input[CONF_USERNAME],
-                            CONF_PASSWORD: user_input[CONF_PASSWORD],
-                            CONF_ACCOUNT: user_input[CONF_USERNAME],
-                            CONF_CLIENT_SECRET: user_input.get(CONF_CLIENT_SECRET, ""),
-                            CONF_DEVICE_NAME: user_input.get(
-                                CONF_DEVICE_NAME, "Home Assistant"
-                            ),
-                            CONF_PHONE_ID: phone_id,
-                            CONF_REFRESH_TOKEN: client.refresh_token,
-                        }
-                    )
-                    if user_input.get(CONF_DISARM_CODE):
-                        self._data[CONF_DISARM_CODE] = user_input[CONF_DISARM_CODE]
-                    if user_input.get(CONF_ARM_CODE):
-                        self._data[CONF_ARM_CODE] = user_input[CONF_ARM_CODE]
-
-                    self._sites = {
-                        site["siteId"]: site.get("name") or site["siteId"]
-                        for site in sites
-                        if site.get("siteId")
-                    }
-                    if len(self._sites) == 1:
-                        site_id = next(iter(self._sites))
-                        return await self._create_maprotection_entry(site_id)
-                    return await self.async_step_maprotection_site()
+                result = await self._maprotection_finish(sites)
+                if result is not None:
+                    return result
+                errors["base"] = "no_sites"
 
         return self.async_show_form(
             step_id="maprotection",
             data_schema=MAPROTECTION_SCHEMA,
             errors=errors,
         )
+
+    async def async_step_maprotection_authorize(self, user_input=None):
+        """Wait for the user to authorize this device by SMS, then continue.
+
+        The backend sent an SMS to the account's phone; approval happens there,
+        not here. The user validates this form once done, and we retry.
+        """
+        errors = {}
+        if user_input is not None:
+            try:
+                sites = await self._maprotection_connect()
+            except NexecurDeviceNotAuthorizedError as err:
+                self._auth_num_tel = err.num_tel
+                errors["base"] = "device_pending"
+            except NexecurAuthError:
+                errors["base"] = "auth"
+            except NexecurError:
+                errors["base"] = "service_unavailable"
+            except Exception:
+                errors["base"] = "unknown"
+            else:
+                result = await self._maprotection_finish(sites)
+                if result is not None:
+                    return result
+                errors["base"] = "no_sites"
+
+        return self.async_show_form(
+            step_id="maprotection_authorize",
+            data_schema=vol.Schema({}),
+            errors=errors,
+            description_placeholders={"num_tel": self._auth_num_tel or ""},
+        )
+
+    async def _maprotection_connect(self):
+        """Log in, authorize this device, and return the account's sites.
+
+        Raises NexecurDeviceNotAuthorizedError while the phone is not yet
+        approved. Stores a fresh refresh token on success.
+        """
+        client = NexecurMaProtectionClient(
+            username=self._data[CONF_USERNAME],
+            password=self._data[CONF_PASSWORD],
+            phone_id=self._data[CONF_PHONE_ID],
+            client_secret=self._data.get(CONF_CLIENT_SECRET, ""),
+            device_name=self._data.get(CONF_DEVICE_NAME, "Home Assistant"),
+            session=async_get_clientsession(self.hass),
+        )
+        await client.async_login()
+        await client.async_request_device_authorization()
+        sites = await client.async_get_sites()
+        self._data[CONF_REFRESH_TOKEN] = client.refresh_token
+        return sites
+
+    async def _maprotection_finish(self, sites):
+        """Route to site selection or entry creation; None means no sites."""
+        if not sites:
+            return None
+        self._sites = {
+            site["siteId"]: site.get("name") or site["siteId"]
+            for site in sites
+            if site.get("siteId")
+        }
+        if len(self._sites) == 1:
+            return await self._create_maprotection_entry(next(iter(self._sites)))
+        return await self.async_step_maprotection_site()
 
     async def async_step_maprotection_site(self, user_input=None):
         """Pick which site to control when the account has several."""

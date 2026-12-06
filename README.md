@@ -210,6 +210,9 @@ cycle, ou rechargez l'intégration.
 Le détail de chaque version est sur la page
 [Releases](https://github.com/Loule95450/homeassistant-nexecur/releases).
 
+- **5.1.4** — Ma Protection Maison : correction de l'adresse du serveur. Les
+  appels partaient vers le mauvais hôte, ce qui empêchait l'envoi du SMS
+  d'autorisation et bloquait la connexion sur « service indisponible ».
 - **5.1.3** — Ma Protection Maison : ajout de l'en-tête de marque attendu par le
   serveur, qui corrige le « service indisponible » juste après la connexion.
 - **5.1.2** — Ma Protection Maison : connexion corrigée, autorisation par SMS

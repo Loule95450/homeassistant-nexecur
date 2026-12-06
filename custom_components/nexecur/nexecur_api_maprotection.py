@@ -7,9 +7,11 @@ Reverse-engineered from the iOS app (bundle id ``fr.nexecur.maprotection``):
   The client requires a fixed ``client_secret`` shipped inside the app; without
   it Keycloak answers ``unauthorized_client``. Both the iOS and Android builds
   send the same secret, so it is baked in here as ``CLIENT_SECRET``.
-* The REST API lives at ``https://front.maprotectionmaison.fr``. Every call
-  carries ``Authorization: Bearer <token>`` plus a ``phoneId`` header that
-  identifies this install.
+* The REST API lives at ``https://web.maprotectionmaison.fr`` (the host the
+  mobile apps use for sites, devices and device-authorization; ``front.`` only
+  serves ``/version/compatibility``). Every call carries ``Authorization:
+  Bearer <token>``, a ``branding`` header and a ``telId`` header, both equal to
+  this install's ``phoneId``.
 
 A site exposes three arming states, encoded as strings:
 
@@ -50,7 +52,7 @@ except ImportError:  # flat import in the test suite
 _LOGGER = logging.getLogger(__name__)
 
 TOKEN_URL = "https://sso.xiotnxc.com/auth/realms/nx-realm/protocol/openid-connect/token"
-API_BASE_URL = "https://front.maprotectionmaison.fr"
+API_BASE_URL = "https://web.maprotectionmaison.fr"
 CLIENT_ID = "nx-api"
 # Fixed secret of the confidential "nx-api" client, shipped in the iOS and
 # Android apps. Required: Keycloak rejects the token request without it.
@@ -263,6 +265,8 @@ class NexecurMaProtectionClient:
         return {
             "Authorization": f"Bearer {self._access_token}",
             "branding": BRANDING,
+            # The apps identify the device with telId (= phoneId) on every call.
+            "telId": self._phone_id,
             "phoneId": self._phone_id,
             "platform": "CLIENT_IOS",
             "device_model": self._device_name,

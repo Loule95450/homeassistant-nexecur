@@ -79,7 +79,7 @@
       },
       "maprotection_authorize": {
         "title": "Ma Protection Maison - Autoriser cet appareil",
-        "description": "Home Assistant doit être autorisé sur votre compte. Un SMS a été envoyé au {num_tel}. Suivez-le pour autoriser cet appareil, puis cliquez sur Valider."
+        "description": "Home Assistant doit être autorisé sur votre compte. Un SMS contenant un lien a été envoyé au {num_tel}. Ouvrez ce lien pour autoriser cet appareil, puis revenez ici et cliquez sur Valider."
       },
       "maprotection_site": {
         "title": "Ma Protection Maison - Site",

@@ -79,7 +79,7 @@
       },
       "maprotection_authorize": {
         "title": "Ma Protection Maison - Authorise this device",
-        "description": "Home Assistant must be authorised on your account. An SMS was sent to {num_tel}. Follow it to authorise this device, then click Submit."
+        "description": "Home Assistant must be authorised on your account. An SMS with a link was sent to {num_tel}. Open that link to authorise this device, then come back here and click Submit."
       },
       "maprotection_site": {
         "title": "Ma Protection Maison - Site",

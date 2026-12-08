@@ -60,6 +60,10 @@
           "sms_code": "Code de vérification"
         }
       },
+      "reauth_maprotection": {
+        "title": "Ma Protection Maison - Autoriser de nouveau cet appareil",
+        "description": "Le serveur a perdu l'autorisation de cet appareil : la liste des sites revient vide et l'intégration reste indisponible. Un SMS contenant un lien a été envoyé au {num_tel}. Ouvrez ce lien pour autoriser de nouveau cet appareil, puis revenez ici et cliquez sur Valider.\n\nVos entités, votre historique et vos automatisations sont conservés."
+      },
       "maprotection": {
         "title": "Nexecur - Ma Protection Maison",
         "description": "Renseignez vos identifiants de l'application Ma Protection",

@@ -206,6 +206,9 @@ reload the integration.
 The details of each version are on the
 [Releases](https://github.com/Loule95450/homeassistant-nexecur/releases) page.
 
+- **5.1.5** — Ma Protection Maison: an empty site list is no longer treated
+  as a deleted site — the integration keeps retrying, then offers SMS
+  re-authentication if the device lost its authorisation.
 - **5.1.4** — Ma Protection Maison: fixed the server address. Calls went to the
   wrong host, which stopped the authorisation SMS from being sent and left
   sign-in stuck on "service unavailable".

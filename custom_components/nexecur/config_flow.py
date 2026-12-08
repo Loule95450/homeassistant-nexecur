@@ -180,6 +180,9 @@ class NexecurConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._data: dict = {}
         self._sites: dict = {}
         self._auth_num_tel: str = ""
+        # One-shot guard: only request a Ma Protection authorization SMS once
+        # per re-authentication flow.
+        self._auth_sms_sent = False
 
     async def async_step_user(self, user_input=None):
         """Step 1: Choose alarm version."""
@@ -508,7 +511,112 @@ class NexecurConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_reauth(self, entry_data):
         """Handle re-authentication triggered by ConfigEntryAuthFailed."""
         self._enrolment_code_sent = False
+        self._auth_sms_sent = False
+        entry = self.hass.config_entries.async_get_entry(self.context["entry_id"])
+        if (
+            entry is not None
+            and entry.data.get(CONF_ALARM_VERSION) == ALARM_VERSION_MAPROTECTION
+        ):
+            # Ma Protection re-authorizes with an SMS link, not a code:
+            # the Hikvision enrolment step below would ask for the wrong thing.
+            return await self.async_step_reauth_maprotection()
         return await self.async_step_reauth_confirm()
+
+    def _reauth_maprotection_client(self, entry):
+        """Build a Ma Protection client from the stored entry data."""
+        return NexecurMaProtectionClient(
+            username=entry.data[CONF_USERNAME],
+            password=entry.data[CONF_PASSWORD],
+            phone_id=entry.data[CONF_PHONE_ID],
+            site_id=entry.data.get(CONF_SITE_ID, ""),
+            client_secret=entry.data.get(CONF_CLIENT_SECRET, ""),
+            device_name=entry.data.get(CONF_DEVICE_NAME, "Home Assistant"),
+            session=async_get_clientsession(self.hass),
+            refresh_token=entry.data.get(CONF_REFRESH_TOKEN, ""),
+        )
+
+    async def _reauth_maprotection_connect(self, entry):
+        """Log in, authorize this device, and return the account's sites.
+
+        Same phoneId as the stored entry, so entities and history survive.
+        Stores a fresh refresh token on the entry when it rotates.
+        """
+        client = self._reauth_maprotection_client(entry)
+        try:
+            await client.async_login()
+            await client.async_request_device_authorization()
+            sites = await client.async_get_sites()
+        finally:
+            await client.async_close()
+        if client.refresh_token and client.refresh_token != entry.data.get(
+            CONF_REFRESH_TOKEN
+        ):
+            self.hass.config_entries.async_update_entry(
+                entry,
+                data={**entry.data, CONF_REFRESH_TOKEN: client.refresh_token},
+            )
+        return sites
+
+    async def async_step_reauth_maprotection(self, user_input=None):
+        """Re-authorize a Ma Protection device whose authorization was lost.
+
+        The backend lost this phoneId, so the site list comes back empty and
+        the integration stays unavailable. Ask the backend to send a new SMS
+        link, then reload with the same phoneId: entities and history are
+        preserved, no delete/re-add needed.
+        """
+        entry = self.hass.config_entries.async_get_entry(self.context["entry_id"])
+        errors = {}
+        if user_input is None:
+            # First time the form is shown: request the authorization SMS once.
+            if not self._auth_sms_sent:
+                client = self._reauth_maprotection_client(entry)
+                try:
+                    await client.async_login()
+                    await client.async_request_device_authorization()
+                except NexecurDeviceNotAuthorizedError as err:
+                    self._auth_num_tel = err.num_tel
+                    self._auth_sms_sent = True
+                except NexecurAuthError:
+                    errors["base"] = "auth"
+                except NexecurError:
+                    errors["base"] = "service_unavailable"
+                except Exception:
+                    errors["base"] = "unknown"
+                else:
+                    # Already authorized (204): nothing to approve, just reload.
+                    await self.hass.config_entries.async_reload(entry.entry_id)
+                    return self.async_abort(reason="reauth_successful")
+                finally:
+                    await client.async_close()
+        else:
+            # The user followed the SMS link: retry the connection.
+            try:
+                sites = await self._reauth_maprotection_connect(entry)
+            except NexecurDeviceNotAuthorizedError as err:
+                self._auth_num_tel = err.num_tel
+                errors["base"] = "device_pending"
+            except NexecurAuthError:
+                errors["base"] = "auth"
+            except NexecurError:
+                errors["base"] = "service_unavailable"
+            except Exception:
+                errors["base"] = "unknown"
+            else:
+                if any(
+                    site.get("siteId") == entry.data.get(CONF_SITE_ID)
+                    for site in sites
+                ):
+                    await self.hass.config_entries.async_reload(entry.entry_id)
+                    return self.async_abort(reason="reauth_successful")
+                errors["base"] = "no_sites"
+
+        return self.async_show_form(
+            step_id="reauth_maprotection",
+            data_schema=vol.Schema({}),
+            errors=errors,
+            description_placeholders={"num_tel": self._auth_num_tel or ""},
+        )
 
     async def async_step_reauth_confirm(self, user_input=None):
         """Enrol this terminal by confirming the code sent by SMS.

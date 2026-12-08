@@ -114,6 +114,16 @@ class NexecurDeviceNotAuthorizedError(NexecurError):
         )
 
 
+class NexecurEmptySiteListError(NexecurConnectionError):
+    """The backend returned an empty site list.
+
+    This is a transient outage, not a deleted site: the list is filtered by
+    phoneId, so it also comes back empty when the device lost its
+    authorization server-side. Callers must not conclude from it that the
+    configured site no longer exists.
+    """
+
+
 class NexecurMaProtectionClient:
     """Minimal async client: authenticate, read site state, change it."""
 
@@ -334,6 +344,16 @@ class NexecurMaProtectionClient:
         return data if isinstance(data, list) else []
 
     def _site_from_list(self, sites: List[Dict[str, Any]]) -> Dict[str, Any]:
+        if not sites:
+            # An empty list is a transient outage (or a lost device
+            # authorization), not a deleted site: report it as a connection
+            # error so the caller keeps retrying instead of concluding the
+            # site is gone.
+            _LOGGER.debug("Ma Protection site list returned empty")
+            raise NexecurEmptySiteListError(
+                "Site list returned empty; the service may be temporarily "
+                "unavailable"
+            )
         for site in sites:
             if site.get("siteId") == self._site_id:
                 return site
@@ -485,6 +505,7 @@ __all__ = [
     "NexecurMaProtectionClient",
     "NexecurError",
     "NexecurDeviceNotAuthorizedError",
+    "NexecurEmptySiteListError",
     "CLIENT_SECRET",
     "BRANDING",
     "PHONE_AUTH_PATH",

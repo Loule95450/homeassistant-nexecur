@@ -15,12 +15,17 @@ from nexecur_api_maprotection import (  # noqa: E402
     ARM_MODE_TO_STATE,
     BRANDING,
     CLIENT_SECRET,
+    NexecurEmptySiteListError,
     NexecurMaProtectionClient,
     SITE_STATE_NIGHT,
     SITE_STATE_OFF,
     SITE_STATE_TOTAL,
 )
-from nexecur_api import NexecurAuthError, NexecurUnavailableError  # noqa: E402
+from nexecur_api import (  # noqa: E402
+    NexecurAuthError,
+    NexecurConnectionError,
+    NexecurUnavailableError,
+)
 
 
 SITES_RESPONSE = [
@@ -147,6 +152,19 @@ async def test_get_status_missing_site_raises():
     client._access_expiry = time.monotonic() + 1000
     with pytest.raises(NexecurUnavailableError):
         await client.async_get_status()
+
+
+async def test_get_status_empty_site_list_is_transient():
+    session = _FakeSession(request_payload=[])
+    client = _client(session, site_id="SITE_A")
+    client._access_token = "AT"
+    client._access_expiry = time.monotonic() + 1000
+    # An empty list is a transient outage (or a lost device authorization),
+    # not a deleted site: it must surface as a connection error, so the
+    # coordinator keeps retrying instead of concluding the site is gone.
+    with pytest.raises(NexecurEmptySiteListError) as excinfo:
+        await client.async_get_status()
+    assert isinstance(excinfo.value, NexecurConnectionError)
 
 
 async def test_set_site_state_puts_expected_body():

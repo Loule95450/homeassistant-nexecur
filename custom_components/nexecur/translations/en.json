@@ -60,6 +60,10 @@
           "sms_code": "Verification code"
         }
       },
+      "reauth_maprotection": {
+        "title": "Ma Protection Maison - Re-authorise this device",
+        "description": "The server lost this device's authorisation: the site list comes back empty and the integration stays unavailable. An SMS with a link was sent to {num_tel}. Open that link to authorise this device again, then come back here and click Submit.\n\nYour entities, history and automations are preserved."
+      },
       "maprotection": {
         "title": "Nexecur - Ma Protection Maison",
         "description": "Enter your Ma Protection app credentials",

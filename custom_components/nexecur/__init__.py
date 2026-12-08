@@ -50,11 +50,19 @@ from .nexecur_api_hikvision import (
     NexecurError as HikvisionError,
     NexecurMfaRequired,
 )
-from .nexecur_api_maprotection import NexecurMaProtectionClient
+from .nexecur_api_maprotection import (
+    NexecurDeviceNotAuthorizedError,
+    NexecurEmptySiteListError,
+    NexecurMaProtectionClient,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
 SCAN_INTERVAL = timedelta(seconds=30)
+
+# Consecutive empty site lists (Ma Protection) after which the coordinator
+# probes whether the device is still authorized: 10 refreshes at 30 s ≈ 5 min.
+EMPTY_SITE_LIST_PROBE_AFTER = 10
 
 # Keys from raw API responses that must never reach coordinator.data:
 # they would end up exposed in entity state attributes
@@ -230,9 +238,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 entry, data={**entry.data, "id_device": client.id_device}
             )
 
+    # Consecutive empty site lists seen by the Ma Protection client. The
+    # list is filtered by phoneId server-side, so an empty list can also mean
+    # the device lost its authorization: after a while, probe it (below).
+    empty_site_list_streak = 0
+
     async def async_update():
+        nonlocal empty_site_list_streak
         try:
             state = await client.async_get_status()
+            # A successful refresh ends any empty-list streak.
+            empty_site_list_streak = 0
 
             # Start with existing coordinator data to preserve switch states
             data = coordinator.data.copy() if coordinator.data else {}
@@ -319,6 +335,33 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # The cloud dropped this terminal's enrolment while we were running.
             # Ask for a new code instead of retrying forever.
             raise ConfigEntryAuthFailed(str(err)) from err
+        except NexecurEmptySiteListError as err:
+            # Ma Protection only: this error is raised solely by that client
+            # when the backend returns an empty site list. The list staying
+            # empty may mean the device lost its authorization server-side,
+            # in which case no amount of retrying brings the site back.
+            # After ~5 minutes of empty lists, probe the authorization once:
+            # a 204 means the device is still authorized and the outage is
+            # transient, so keep retrying; a lost authorization (or a
+            # rejected session) raises ConfigEntryAuthFailed, so Home
+            # Assistant offers the re-authentication flow instead of
+            # staying stuck in "retry".
+            empty_site_list_streak += 1
+            if empty_site_list_streak >= EMPTY_SITE_LIST_PROBE_AFTER:
+                empty_site_list_streak = 0
+                if hasattr(client, "async_request_device_authorization"):
+                    try:
+                        await client.async_request_device_authorization()
+                    except NexecurDeviceNotAuthorizedError as auth_err:
+                        raise ConfigEntryAuthFailed(str(auth_err)) from auth_err
+                    except NexecurAuthError as auth_err:
+                        raise ConfigEntryAuthFailed(str(auth_err)) from auth_err
+                    except NexecurError as probe_err:
+                        _LOGGER.debug(
+                            "Ma Protection device-authorization probe failed: %s",
+                            probe_err,
+                        )
+            raise UpdateFailed(str(err)) from err
         except (NexecurError, HikvisionError) as err:
             raise UpdateFailed(str(err)) from err
 

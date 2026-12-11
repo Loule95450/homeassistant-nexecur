@@ -201,6 +201,18 @@ class NexecurMaProtectionClient:
         }
         await self._token_request(data)
 
+    async def async_force_password_login(self) -> None:
+        """Drop the stored session and open a brand-new one with the password.
+
+        A refresh keeps the same server session alive; when the site list
+        stays empty that session is the suspect, so a full re-login is the
+        only way to reset it.
+        """
+        self._refresh_token = ""
+        self._access_token = ""
+        self._access_expiry = 0.0
+        await self._password_login()
+
     async def _refresh_access_token(self) -> None:
         data = {
             "grant_type": "refresh_token",

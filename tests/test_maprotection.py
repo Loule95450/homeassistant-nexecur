@@ -114,6 +114,19 @@ async def test_login_sends_builtin_client_secret():
     assert body["client_secret"] == CLIENT_SECRET
 
 
+async def test_force_password_login_ignores_refresh_token():
+    # Even with a stored refresh token, a forced re-login must start a brand-new
+    # session with the password grant (not resurrect the old one via refresh).
+    session = _FakeSession()
+    client = _client(session, site_id="SITE_A", refresh_token="OLDREFRESH")
+    client._access_token = "STALE"
+    await client.async_force_password_login()
+    body = session.calls[-1][2]
+    assert body["grant_type"] == "password"
+    assert "refresh_token" not in body
+    assert client.token == "AT"
+
+
 async def test_login_includes_client_secret_when_set():
     session = _FakeSession()
     client = _client(session, site_id="SITE_A", client_secret="shh")

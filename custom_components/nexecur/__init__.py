@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 import logging
+import time
 from typing import Union
 
 from homeassistant.config_entries import ConfigEntry
@@ -60,9 +61,14 @@ _LOGGER = logging.getLogger(__name__)
 
 SCAN_INTERVAL = timedelta(seconds=30)
 
-# Consecutive empty site lists (Ma Protection) after which the coordinator
-# probes whether the device is still authorized: 10 refreshes at 30 s ≈ 5 min.
-EMPTY_SITE_LIST_PROBE_AFTER = 10
+# How long the Ma Protection site list may stay empty before the coordinator
+# tries to recover the session (force a fresh login, re-check authorization).
+EMPTY_SITE_LIST_RECOVER_AFTER_S = 300  # ~5 min
+
+# When the Ma Protection site list first came back empty, per config entry id.
+# Kept at module level so the timer survives a setup retry (which rebuilds the
+# coordinator closure and would otherwise reset it every attempt).
+_MP_EMPTY_SINCE: dict[str, float] = {}
 
 # Keys from raw API responses that must never reach coordinator.data:
 # they would end up exposed in entity state attributes
@@ -201,7 +207,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         try:
             await client.async_login()
         except NexecurAuthError as err:
-            raise ConfigEntryError(str(err)) from err
+            # Credentials or session rejected: offer re-authentication (ask for
+            # a new SMS-link authorization) instead of failing permanently.
+            raise ConfigEntryAuthFailed(str(err)) from err
         except NexecurError as err:
             raise ConfigEntryNotReady(str(err)) from err
         _persist_maprotection_token(hass, entry, client)
@@ -238,17 +246,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 entry, data={**entry.data, "id_device": client.id_device}
             )
 
-    # Consecutive empty site lists seen by the Ma Protection client. The
-    # list is filtered by phoneId server-side, so an empty list can also mean
-    # the device lost its authorization: after a while, probe it (below).
-    empty_site_list_streak = 0
-
     async def async_update():
-        nonlocal empty_site_list_streak
         try:
             state = await client.async_get_status()
-            # A successful refresh ends any empty-list streak.
-            empty_site_list_streak = 0
+            # A successful refresh ends any empty-list recovery timer.
+            _MP_EMPTY_SINCE.pop(entry.entry_id, None)
 
             # Start with existing coordinator data to preserve switch states
             data = coordinator.data.copy() if coordinator.data else {}
@@ -336,19 +338,34 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # Ask for a new code instead of retrying forever.
             raise ConfigEntryAuthFailed(str(err)) from err
         except NexecurEmptySiteListError as err:
-            # Ma Protection only: this error is raised solely by that client
-            # when the backend returns an empty site list. The list staying
-            # empty may mean the device lost its authorization server-side,
-            # in which case no amount of retrying brings the site back.
-            # After ~5 minutes of empty lists, probe the authorization once:
-            # a 204 means the device is still authorized and the outage is
-            # transient, so keep retrying; a lost authorization (or a
-            # rejected session) raises ConfigEntryAuthFailed, so Home
-            # Assistant offers the re-authentication flow instead of
-            # staying stuck in "retry".
-            empty_site_list_streak += 1
-            if empty_site_list_streak >= EMPTY_SITE_LIST_PROBE_AFTER:
-                empty_site_list_streak = 0
+            # Ma Protection only: raised solely by that client when the backend
+            # returns an empty site list. A short outage is transient, so keep
+            # retrying. But a plain refresh keeps the same server session
+            # alive, and if that session is the reason the list is empty, it
+            # never recovers on its own. After ~5 minutes of empty lists, reset
+            # the session with a full login, then re-check the authorization:
+            # a lost authorization (or rejected credentials) raises
+            # ConfigEntryAuthFailed so Home Assistant offers re-authentication
+            # instead of staying stuck in "retry". The timer lives outside this
+            # closure so it survives a setup retry.
+            now = time.monotonic()
+            since = _MP_EMPTY_SINCE.setdefault(entry.entry_id, now)
+            if now - since >= EMPTY_SITE_LIST_RECOVER_AFTER_S:
+                # Restart the window so recovery runs at most once per interval.
+                _MP_EMPTY_SINCE[entry.entry_id] = now
+                if hasattr(client, "async_force_password_login"):
+                    try:
+                        await client.async_force_password_login()
+                        # Save the fresh token now: a setup retry rebuilds the
+                        # client from entry.data, and without this it would pick
+                        # the stale session back up and stay empty.
+                        _persist_maprotection_token(hass, entry, client)
+                    except NexecurAuthError as auth_err:
+                        raise ConfigEntryAuthFailed(str(auth_err)) from auth_err
+                    except NexecurError as relogin_err:
+                        _LOGGER.debug(
+                            "Ma Protection session reset failed: %s", relogin_err
+                        )
                 if hasattr(client, "async_request_device_authorization"):
                     try:
                         await client.async_request_device_authorization()
@@ -406,6 +423,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         hass.data[DOMAIN].pop(entry.entry_id, None)
+        _MP_EMPTY_SINCE.pop(entry.entry_id, None)
     return unload_ok
 
 

@@ -206,6 +206,11 @@ reload the integration.
 The details of each version are on the
 [Releases](https://github.com/Loule95450/homeassistant-nexecur/releases) page.
 
+- **5.1.6** — Ma Protection Maison: if the state stays "unavailable" for
+  several minutes, the integration now starts from a fresh sign-in and
+  re-checks the authorisation; if it is lost, it offers SMS re-authentication
+  instead of staying stuck in retry, with no need to delete and re-add the
+  integration.
 - **5.1.5** — Ma Protection Maison: an empty site list is no longer treated
   as a deleted site — the integration keeps retrying, then offers SMS
   re-authentication if the device lost its authorisation.

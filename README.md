@@ -210,6 +210,11 @@ cycle, ou rechargez l'intégration.
 Le détail de chaque version est sur la page
 [Releases](https://github.com/Loule95450/homeassistant-nexecur/releases).
 
+- **5.1.6** — Ma Protection Maison : si l'état reste « indisponible » plusieurs
+  minutes, l'intégration repart d'une connexion neuve et revérifie
+  l'autorisation ; si celle-ci est perdue, elle propose la ré-authentification
+  par SMS au lieu de rester bloquée en nouvelle tentative, sans supprimer puis
+  réajouter l'intégration.
 - **5.1.5** — Ma Protection Maison : une liste de sites vide n'est plus
   traitée comme un site supprimé — l'intégration réessaie, puis propose la
   ré-authentification par SMS si l'appareil a perdu son autorisation.

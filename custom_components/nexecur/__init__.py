@@ -37,6 +37,7 @@ from .const import (
     CONF_USERNAME,
     CONF_SITE_ID,
     CONF_CLIENT_SECRET,
+    CONF_FCM_CREDENTIALS,
     CONF_PHONE_ID,
     CONF_REFRESH_TOKEN,
     ALARM_VERSION_VIDEOFIED,
@@ -97,6 +98,7 @@ SESSION_KEYS = frozenset(
         CONF_USER_INFO,
         CONF_API_DOMAIN,
         CONF_REFRESH_TOKEN,
+        CONF_FCM_CREDENTIALS,
     }
 )
 
@@ -144,6 +146,28 @@ def _persist_maprotection_token(
     hass.config_entries.async_update_entry(
         entry, data={**entry.data, CONF_REFRESH_TOKEN: token}
     )
+
+
+async def _async_register_maprotection_push(
+    hass: HomeAssistant, entry: ConfigEntry, client: NexecurMaProtectionClient
+) -> None:
+    """Give this device a push token so the backend keeps its authorization.
+
+    Best effort: the push channel is unused, so any failure (no FCM token, a
+    rejected /firebase/config) is logged and ignored. The token is obtained
+    once and persisted, then reused on every later login.
+    """
+    if client.fcm_credentials is None:
+        credentials = await client.async_obtain_fcm_credentials()
+        if not credentials:
+            return
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_FCM_CREDENTIALS: credentials}
+        )
+    try:
+        await client.async_register_push()
+    except NexecurError as err:
+        _LOGGER.debug("Ma Protection push registration failed: %s", err)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -203,6 +227,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             device_name=entry.data.get(CONF_DEVICE_NAME, "Home Assistant"),
             session=session,
             refresh_token=entry.data.get(CONF_REFRESH_TOKEN, ""),
+            fcm_credentials=entry.data.get(CONF_FCM_CREDENTIALS),
         )
         try:
             await client.async_login()
@@ -213,6 +238,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         except NexecurError as err:
             raise ConfigEntryNotReady(str(err)) from err
         _persist_maprotection_token(hass, entry, client)
+        await _async_register_maprotection_push(hass, entry, client)
         _LOGGER.debug(
             "Nexecur Ma Protection setup: token=%s site=%s",
             "obtained" if client.token else "missing",
@@ -369,6 +395,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 if hasattr(client, "async_request_device_authorization"):
                     try:
                         await client.async_request_device_authorization()
+                        # Authorized again: re-attach the push token so the
+                        # backend keeps this device through the next cleanup.
+                        await _async_register_maprotection_push(
+                            hass, entry, client
+                        )
                     except NexecurDeviceNotAuthorizedError as auth_err:
                         raise ConfigEntryAuthFailed(str(auth_err)) from auth_err
                     except NexecurAuthError as auth_err:

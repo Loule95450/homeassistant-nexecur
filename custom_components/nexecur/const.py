@@ -73,3 +73,7 @@ CONF_PHONE_ID = "phone_id"
 # Persisted OAuth refresh token: lets setup resume without re-sending the
 # password on every restart.
 CONF_REFRESH_TOKEN = "refresh_token"
+# Persisted push-registration credentials (the FCM token this install sends to
+# the backend). Obtained once and reused: the backend drops the authorization
+# of a device that has no push token registered, so it must stay stable.
+CONF_FCM_CREDENTIALS = "fcm_credentials"

@@ -376,3 +376,57 @@ async def test_device_authorization_pending_on_201():
     with pytest.raises(NexecurDeviceNotAuthorizedError) as exc:
         await client.async_request_device_authorization()
     assert exc.value.pending is True
+
+
+from nexecur_api_maprotection import (  # noqa: E402
+    FCM_OS,
+    FIREBASE_CONFIG_PATH,
+    _gcm_checkin_request,
+    _parse_checkin_response,
+)
+
+
+async def test_register_push_posts_firebase_config():
+    session = _FakeSession(request_payload=None)
+    client = _authed_client(session)
+    client._fcm_credentials = {"token": "fid:APA91bTOKEN"}
+    await client.async_register_push()
+    method, url, body, headers, _ = session.calls[-1]
+    assert method == "POST"
+    assert url.endswith(FIREBASE_CONFIG_PATH)
+    assert body == {"firebaseId": "fid:APA91bTOKEN", "os": FCM_OS}
+    assert headers["telId"] == "phone123"
+
+
+async def test_register_push_noop_without_token():
+    session = _FakeSession(request_payload=None)
+    client = _authed_client(session)
+    await client.async_register_push()
+    assert session.calls == []
+
+
+def test_checkin_response_parser_round_trip():
+    # Craft a response: field 3 (time_msec, varint), 7 (android_id, fixed64),
+    # 8 (security_token, fixed64), 1 (stats_ok, varint) in mixed order.
+    def fixed64(field, value):
+        return bytes([(field << 3) | 1]) + value.to_bytes(8, "little")
+
+    def varint_field(field, value):
+        return bytes([(field << 3) | 0, value])
+
+    data = (
+        varint_field(1, 1)
+        + fixed64(7, 5600127947977108644)
+        + varint_field(3, 42)
+        + fixed64(8, 1190786897241537295)
+    )
+    android_id, security_token = _parse_checkin_response(data)
+    assert android_id == 5600127947977108644
+    assert security_token == 1190786897241537295
+
+
+def test_checkin_request_is_deterministic_bytes():
+    # Encodes without error and carries the static version marker (field 14 = 3).
+    payload = _gcm_checkin_request()
+    assert isinstance(payload, bytes) and len(payload) > 10
+    assert b"94.0.4606.51" in payload

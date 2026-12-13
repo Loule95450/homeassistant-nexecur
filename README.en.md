@@ -206,6 +206,11 @@ reload the integration.
 The details of each version are on the
 [Releases](https://github.com/Loule95450/homeassistant-nexecur/releases) page.
 
+- **5.1.7** — Ma Protection Maison: the integration now registers with the
+  service the way the mobile app does, so the device keeps its authorisation.
+  This targets the nightly disconnection (around 4 a.m.) that left the alarm
+  "unavailable" and forced a new SMS authorisation, sometimes a delete and
+  re-add of the integration.
 - **5.1.6** — Ma Protection Maison: if the state stays "unavailable" for
   several minutes, the integration now starts from a fresh sign-in and
   re-checks the authorisation; if it is lost, it offers SMS re-authentication

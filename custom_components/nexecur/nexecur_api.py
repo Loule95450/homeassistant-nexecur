@@ -45,6 +45,13 @@ class NexecurError(Exception):
 class NexecurAuthError(NexecurError):
     pass
 
+class NexecurSessionError(NexecurAuthError):
+    """A session token was rejected; logging in again may be all it takes.
+
+    Unlike a plain NexecurAuthError, this says nothing about the stored
+    credentials, so it must not send the user to re-authentication.
+    """
+
 class NexecurUnavailableError(NexecurError):
     """The service or the panel is temporarily unavailable."""
 
@@ -109,15 +116,21 @@ class NexecurClient:
             # Expect token
             token = res.get("token", "")
             if not token:
-                raise NexecurAuthError("No token returned by site API")
+                # The code was not refused (that is a site status): the answer
+                # is just unusable, which says nothing about the credentials.
+                raise NexecurUnavailableError("No token returned by site API")
             self._token = token
             # Register device to obtain id_device if necessary
             reg = await self._register()
             # Some responses place id_device directly at root
             self._id_device = str(reg.get("id_device") or res.get("id_device") or "")
             if not self._id_device:
-                _LOGGER.debug("Register response: %s", reg)
-                raise NexecurAuthError("Unable to register device (no id_device)")
+                # Never log the body: it can carry the token or device identifiers.
+                _LOGGER.debug(
+                    "Register response has no id_device: status=%s fields=%d",
+                    reg.get("status"), len(reg),
+                )
+                raise NexecurUnavailableError("Unable to register device (no id_device)")
 
     async def async_get_status(self) -> NexecurState:
         await self._ensure_token_valid()
@@ -125,7 +138,11 @@ class NexecurClient:
         salt = await self._get_salt()
         pwd_hash, pin_hash = self._compute_hashes(self._password_plain, salt)
         data = await self._site(pwd_hash, pin_hash)
-        status = int(data.get("panel_status", 0))
+        try:
+            status = int(data["panel_status"])
+        except (KeyError, TypeError, ValueError) as err:
+            # Never default to "disarmed": the panel may well be armed.
+            raise NexecurUnavailableError("No usable panel status in the site response") from err
         panel_sp1_available = bool(int(data.get("panel_sp1", 0)))
         panel_sp2_available = bool(int(data.get("panel_sp2", 0)))
         return NexecurState(
@@ -249,7 +266,11 @@ class NexecurClient:
         }
         data = await self._post_json(REGISTER_URI, json=body, token=self._token or None)
         if data.get("status") != 0:
-            _LOGGER.debug("Register response: %s", data)
+            # Never log the body: it can carry the token or device identifiers.
+            _LOGGER.debug(
+                "Register rejected: status=%s has_id_device=%s",
+                data.get("status"), bool(data.get("id_device")),
+            )
         return data
 
     async def _panel_status(self, order_status: int) -> None:

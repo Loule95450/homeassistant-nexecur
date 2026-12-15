@@ -238,3 +238,68 @@ class TestAlarmStates:
     def test_status_armed_away(self):
         """Test armed away status code"""
         assert 2 == 2  # Armed away
+
+
+class TestUnknownStateAndRejectedLogin:
+    """A missing status is never "disarmed"; a rejected login is told apart."""
+
+    @pytest.fixture
+    def client(self):
+        return NexecurClient(id_site="12345", password="mypin123")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("site", [
+        {"message": "OK", "status": 0, "panel_sp1": 1},
+        {"message": "OK", "status": 0, "panel_status": None},
+        {"message": "OK", "status": 0, "panel_status": "n/a"},
+    ])
+    async def test_missing_panel_status_is_unavailable_not_disarmed(self, client, site):
+        from nexecur_api import NexecurAuthError, NexecurUnavailableError
+
+        client._token = "test_token"
+        with patch.object(client, '_post_json', new_callable=AsyncMock) as mock_post:
+            mock_post.side_effect = [
+                {"message": "OK", "status": 0, "salt": "SaltedBase64=="},
+                site,
+            ]
+            with pytest.raises(NexecurUnavailableError) as excinfo:
+                await client.async_get_status()
+        assert not isinstance(excinfo.value, NexecurAuthError)
+
+    @pytest.mark.asyncio
+    async def test_rejected_code_is_an_auth_error(self, client):
+        from nexecur_api import NexecurAuthError, NexecurSessionError
+
+        with patch.object(client, '_post_json', new_callable=AsyncMock) as mock_post:
+            mock_post.side_effect = [
+                {"message": "OK", "status": 0, "salt": "SaltedBase64=="},
+                {"message": "KO", "status": 3},
+            ]
+            with pytest.raises(NexecurAuthError) as excinfo:
+                await client.async_login()
+        assert not isinstance(excinfo.value, NexecurSessionError)
+
+    @pytest.mark.asyncio
+    async def test_locked_account_is_not_an_auth_error(self, client):
+        """Site status 7: wait, do not ask for another code."""
+        from nexecur_api import NexecurAccountLockedError, NexecurAuthError
+
+        with patch.object(client, '_post_json', new_callable=AsyncMock) as mock_post:
+            mock_post.side_effect = [
+                {"message": "OK", "status": 0, "salt": "SaltedBase64=="},
+                {"message": "KO", "status": 7},
+            ]
+            with pytest.raises(NexecurAccountLockedError) as excinfo:
+                await client.async_login()
+        assert not isinstance(excinfo.value, NexecurAuthError)
+
+    @pytest.mark.asyncio
+    async def test_register_response_is_never_logged(self, client, caplog):
+        import logging
+
+        with patch.object(client, '_post_json', new_callable=AsyncMock) as mock_post:
+            mock_post.return_value = {"status": 1, "token": "SECRETTOKEN", "id_device": "DEV42"}
+            with caplog.at_level(logging.DEBUG):
+                await client._register()
+        assert "SECRETTOKEN" not in caplog.text
+        assert "DEV42" not in caplog.text

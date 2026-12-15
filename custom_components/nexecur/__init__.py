@@ -7,11 +7,7 @@ from typing import Union
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import (
-    ConfigEntryAuthFailed,
-    ConfigEntryError,
-    ConfigEntryNotReady,
-)
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -45,9 +41,16 @@ from .const import (
     ALARM_VERSION_MAPROTECTION,
 )
 from .device_removal import is_stale_sub_device
-from .nexecur_api import NexecurAuthError, NexecurClient, NexecurError
+from .nexecur_api import (
+    NexecurAccountLockedError,
+    NexecurAuthError,
+    NexecurClient,
+    NexecurError,
+    NexecurSessionError,
+)
 from .nexecur_api_hikvision import (
     NexecurHikvisionClient,
+    NexecurAccountLockedError as HikvisionAccountLockedError,
     NexecurAuthError as HikvisionAuthError,
     NexecurError as HikvisionError,
     NexecurMfaRequired,
@@ -71,6 +74,27 @@ EMPTY_SITE_LIST_RECOVER_AFTER_S = 300  # ~5 min
 # Kept at module level so the timer survives a setup retry (which rebuilds the
 # coordinator closure and would otherwise reset it every attempt).
 _MP_EMPTY_SINCE: dict[str, float] = {}
+
+# A locked account is not proof of a wrong PIN or password, so it does not open
+# re-authentication; but every further login attempt can extend the lock. Once
+# the cloud reports one, leave the account alone for this long. Kept at module
+# level, per config entry id, so the pause also holds across setup retries.
+ACCOUNT_LOCKED_BACKOFF_S = 900  # 15 min
+_LOCKED_UNTIL: dict[str, float] = {}
+
+
+def _locked_backoff_message(entry: ConfigEntry, err: Exception | None = None) -> str | None:
+    """Start (given a lock error) or check the pause; None when not paused."""
+    if err is not None:
+        _LOCKED_UNTIL[entry.entry_id] = time.monotonic() + ACCOUNT_LOCKED_BACKOFF_S
+    remaining = _LOCKED_UNTIL.get(entry.entry_id, 0) - time.monotonic()
+    if remaining <= 0:
+        return None
+    return (
+        f"{err or 'The account was reported as locked'}; "
+        f"next attempt in {int(remaining // 60) + 1} min"
+    )
+
 
 # Keys from raw API responses that must never reach coordinator.data:
 # they would end up exposed in entity state attributes
@@ -166,6 +190,9 @@ async def _async_register_maprotection_push(
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {})
 
+    if paused := _locked_backoff_message(entry):
+        raise ConfigEntryNotReady(paused)
+
     session = async_get_clientsession(hass)
     alarm_version = _get_alarm_version(entry)
 
@@ -197,10 +224,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # Keep the feature code the challenge was issued against.
             _persist_session(hass, entry, client)
             raise ConfigEntryAuthFailed(str(err)) from err
+        except HikvisionAccountLockedError as err:
+            raise ConfigEntryNotReady(_locked_backoff_message(entry, err)) from err
         except HikvisionAuthError as err:
-            # The reauth flow only enrols the terminal by SMS; a rejected
-            # password needs the entry set up again.
-            raise ConfigEntryError(str(err)) from err
+            # Rejected password: stop retrying and let the reauth flow ask for
+            # the credentials again.
+            raise ConfigEntryAuthFailed(str(err)) from err
         except HikvisionError as err:
             raise ConfigEntryNotReady(str(err)) from err
 
@@ -255,9 +284,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 await client.async_request_device_authorization()
         except NexecurDeviceNotAuthorizedError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
+        except NexecurSessionError as err:
+            # A token refused right after login is not a rejected password.
+            raise ConfigEntryNotReady(str(err)) from err
         except NexecurAuthError as err:
-            # Credentials or session rejected: offer re-authentication (ask for
-            # a new SMS-link authorization) instead of failing permanently.
+            # Credentials rejected: offer re-authentication instead of failing
+            # permanently.
             raise ConfigEntryAuthFailed(str(err)) from err
         except NexecurError as err:
             raise ConfigEntryNotReady(str(err)) from err
@@ -281,8 +313,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
         try:
             await client.async_login()
+        except NexecurAccountLockedError as err:
+            raise ConfigEntryNotReady(_locked_backoff_message(entry, err)) from err
         except NexecurAuthError as err:
-            raise ConfigEntryError(str(err)) from err
+            # Rejected code: a setup retry would send the same one again, so
+            # ask the user instead.
+            raise ConfigEntryAuthFailed(str(err)) from err
         except NexecurError as err:
             raise ConfigEntryNotReady(str(err)) from err
 
@@ -300,6 +336,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             )
 
     async def async_update():
+        if paused := _locked_backoff_message(entry):
+            raise UpdateFailed(paused)
         try:
             state = await client.async_get_status()
             # A successful refresh ends any empty-list recovery timer.
@@ -429,6 +467,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         )
                     except NexecurDeviceNotAuthorizedError as auth_err:
                         raise ConfigEntryAuthFailed(str(auth_err)) from auth_err
+                    except NexecurSessionError as probe_err:
+                        # A refused token is not a rejected password: retry.
+                        _LOGGER.debug(
+                            "Ma Protection device-authorization probe failed: %s",
+                            probe_err,
+                        )
                     except NexecurAuthError as auth_err:
                         raise ConfigEntryAuthFailed(str(auth_err)) from auth_err
                     except NexecurError as probe_err:
@@ -437,6 +481,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                             probe_err,
                         )
             raise UpdateFailed(str(err)) from err
+        except NexecurSessionError as err:
+            # Ma Protection refused a token, not the password: the next poll
+            # logs in again, and only a rejected login opens re-authentication.
+            raise UpdateFailed(str(err)) from err
+        except (NexecurAccountLockedError, HikvisionAccountLockedError) as err:
+            # Back off: the polls of the next minutes fail without a request.
+            raise UpdateFailed(_locked_backoff_message(entry, err)) from err
+        except (NexecurAuthError, HikvisionAuthError) as err:
+            # The login itself was rejected. Polling on would replay the same
+            # credentials every 30 seconds and can get the account locked:
+            # stop and ask the user to sign in again.
+            raise ConfigEntryAuthFailed(str(err)) from err
         except (NexecurError, HikvisionError) as err:
             raise UpdateFailed(str(err)) from err
 
@@ -482,6 +538,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok:
         hass.data[DOMAIN].pop(entry.entry_id, None)
         _MP_EMPTY_SINCE.pop(entry.entry_id, None)
+        _LOCKED_UNTIL.pop(entry.entry_id, None)
     return unload_ok
 
 

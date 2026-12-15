@@ -62,9 +62,12 @@ AUTH_ERROR_MESSAGES = {
 }
 
 # Codes the caller can act on differently: a missing account means the wrong
-# alarm version was chosen, a lock means waiting is the only option.
+# alarm version was chosen, a lock means waiting is the only option. Only the
+# codes listed here say the credentials were refused; any other code is an
+# unexplained failure and must not be reported as a wrong password.
 AUTH_ERROR_EXCEPTIONS = {
     CODE_BAD_ACCOUNT: NexecurUnknownAccountError,
+    CODE_BAD_PASSWORD: NexecurAuthError,
     CODE_USER_LOCKED: NexecurAccountLockedError,
 }
 
@@ -116,7 +119,6 @@ class NexecurHikvisionClient:
         self._security_info: Dict[str, Any] = {}
         self._devices: List[Dict[str, Any]] = []
         self._current_device_serial: str = ""
-        self._last_known_state: Optional[NexecurState] = None
 
     @staticmethod
     def _format_account(country_code: str, account: str) -> str:
@@ -217,7 +219,7 @@ class NexecurHikvisionClient:
 
         reason = AUTH_ERROR_MESSAGES.get(code, error_msg)
         _LOGGER.error("Login failed [%s]: %s", code, reason)
-        raise AUTH_ERROR_EXCEPTIONS.get(code, NexecurAuthError)(
+        raise AUTH_ERROR_EXCEPTIONS.get(code, NexecurError)(
             f"Login failed [{code}]: {reason}"
         )
 
@@ -225,7 +227,10 @@ class NexecurHikvisionClient:
         """Renew the session from the refresh token.
 
         Returns True when the session is usable afterwards. A False return
-        means the caller has to fall back to a full login.
+        means the cloud refused the refresh and the caller has to fall back to
+        a full login. Raises NexecurError when the cloud could not be reached:
+        the stored session may still be good, and a full login from here would
+        send the password again and trigger the enrolment challenge.
         """
         session = await self._session_ensure()
         url = f"{self._base_url}/v3/apigateway/login"
@@ -239,8 +244,7 @@ class NexecurHikvisionClient:
                 resp.raise_for_status()
                 res_json = await resp.json()
         except Exception as err:
-            _LOGGER.warning("Could not refresh the Nexecur session: %s", err)
-            return False
+            raise NexecurError(f"Could not refresh the Nexecur session: {err}") from err
 
         meta = res_json.get("meta", {})
         code = str(meta.get("code"))
@@ -330,7 +334,12 @@ class NexecurHikvisionClient:
             "smsToken": "",
         }
 
-        _LOGGER.debug("Logging in to Hikvision cloud with account: %s", self._account)
+        # Never log the account itself: it is the user's phone number or email.
+        _LOGGER.debug(
+            "Logging in to Hikvision cloud (email=%s, account length=%d)",
+            "@" in self._account,
+            len(self._account),
+        )
 
         try:
             async with session.post(url, data=data, headers=self._get_headers(), timeout=30) as resp:
@@ -358,7 +367,7 @@ class NexecurHikvisionClient:
                 domain = login_area["apiDomain"].removeprefix("https://").removeprefix("http://")
                 self._base_url = f"https://{domain}"
 
-            _LOGGER.debug("Hikvision login successful for user: %s", self._user_info.get("username", "unknown"))
+            _LOGGER.debug("Hikvision login successful (username returned: %s)", bool(self._user_info.get("username")))
 
             # Fetch devices
             await self._fetch_devices()
@@ -369,8 +378,10 @@ class NexecurHikvisionClient:
             # The cloud could not be reached: nothing says the credentials are wrong.
             raise NexecurError(f"Connection failed during login: {err}") from err
         except Exception as err:
+            # An unusable answer (bad JSON, missing session): the cloud did not
+            # reject the credentials, so this must not ask the user for new ones.
             _LOGGER.error("Login error: %s", err)
-            raise NexecurAuthError(f"Login error: {err}") from err
+            raise NexecurError(f"Login error: {err}") from err
 
     async def _fetch_devices(self) -> None:
         """Fetch the list of devices from the cloud."""
@@ -530,25 +541,21 @@ class NexecurHikvisionClient:
                         uri,
                     )
                     self._session_id = ""
-                    try:
-                        await self.async_ensure_session()
-                        # Retry the request once with new session
-                        return await self._send_isapi(device_serial, method, uri, payload, digest_auth, _retry=False)
-                    except Exception as login_err:
-                        _LOGGER.error(
-                            "Failed to re-authenticate for device %s, %s %s: %s",
-                            device_serial,
-                            method,
-                            uri,
-                            login_err,
-                        )
-                        return {"meta": {"code": 401}, "data": ""}
+                    # A rejected login (bad password, locked account, terminal
+                    # to enrol) must reach the caller, not be retried forever.
+                    await self.async_ensure_session()
+                    # Retry the request once with new session
+                    return await self._send_isapi(device_serial, method, uri, payload, digest_auth, _retry=False)
                 
                 resp.raise_for_status()
                 return await resp.json()
+        except NexecurError:
+            raise
         except Exception as err:
-            _LOGGER.error("ISAPI tunnel error for %s %s: %s", method, uri, err)
-            return {"meta": {"code": 500}, "data": ""}
+            # Never report a failed call as an answer: the caller would take
+            # it for a state it does not know.
+            _LOGGER.debug("ISAPI tunnel error for %s %s: %s", method, uri, err)
+            raise NexecurError(f"ISAPI tunnel error for {method} {uri}: {err}") from err
 
     async def _execute_isapi_command(
         self,
@@ -577,27 +584,19 @@ class NexecurHikvisionClient:
 
         return False, raw_response
 
-    def _get_last_known_or_default_state(self) -> NexecurState:
-        """Return the last known state, or raise if the real state was never observed.
+    async def async_get_status(self) -> NexecurState:
+        """Get the current alarm status.
 
-        Never default to "disarmed": showing a disarmed panel while the alarm
-        may actually be armed is a fail-open for a security system. Raising
+        Raises NexecurError whenever the real state could not be read. Never
+        default to "disarmed" or replay an older state: showing either while
+        the alarm may be armed is a fail-open for a security system. Raising
         makes the coordinator mark the entity unavailable instead.
         """
-        if self._last_known_state is not None:
-            _LOGGER.debug("Returning last known state: status=%d", self._last_known_state.status)
-            return self._last_known_state
-        raise NexecurError("Alarm status unavailable and no previously known state")
-
-    async def async_get_status(self) -> NexecurState:
-        """Get the current alarm status."""
         if not self._session_id:
             await self.async_ensure_session()
 
         if not self._current_device_serial:
-            _LOGGER.warning("No device serial available")
-            # Return last known state if available, otherwise default
-            return self._get_last_known_or_default_state()
+            raise NexecurError("Alarm status unavailable: no device serial")
 
         payload = {
             "AlarmHostStatusCond": {
@@ -617,99 +616,94 @@ class NexecurHikvisionClient:
             payload,
         )
 
+        if not success:
+            raise NexecurError("Failed to get alarm status")
+
         # Parse the status from response
-        status = 0  # Default: disarmed
         raw_data: Dict[str, Any] = {"devices": self._devices}
-        parsed_successfully = False
 
-        if success:
-            # Try to parse JSON from the response
-            try:
-                # Find JSON in the response
-                json_match = re.search(r"\r\n\r\n({.*})", raw_response, re.DOTALL)
-                if json_match:
-                    status_data = json.loads(json_match.group(1))
-                    raw_data["status_response"] = status_data
+        # Find JSON in the response
+        json_match = re.search(r"\r\n\r\n({.*})", raw_response, re.DOTALL)
+        if not json_match:
+            raise NexecurError("Alarm status response has no JSON body")
+        try:
+            status_data = json.loads(json_match.group(1))
+            raw_data["status_response"] = status_data
 
-                    alarm_host_status = status_data.get("AlarmHostStatus", {})
+            alarm_host_status = status_data.get("AlarmHostStatus", {})
 
-                    # Parse subsystem status
-                    # The API returns "arming" field with values: "disarm", "away", "stay"
-                    sub_sys_list = alarm_host_status.get("SubSysList", [])
-                    if sub_sys_list:
-                        for sub_sys in sub_sys_list:
-                            arm_status = sub_sys.get("SubSys", {}).get("arming", "")
-                            _LOGGER.debug("SubSys arming status: %s", arm_status)
-                            if arm_status == "away":
-                                status = 2
-                                break
-                            elif arm_status == "stay":
-                                status = 1
-                                break
-                            elif arm_status == "disarm":
-                                status = 0
+            # Parse subsystem status
+            # The API returns "arming" field with values: "disarm", "away", "stay"
+            arm_statuses = [
+                sub_sys.get("SubSys", {}).get("arming", "")
+                for sub_sys in alarm_host_status.get("SubSysList", [])
+            ]
+            _LOGGER.debug("SubSys arming statuses: %s", arm_statuses)
+            # The first armed subsystem decides, as before.
+            armed = next((s for s in arm_statuses if s in ("away", "stay")), None)
+            if armed:
+                status = 2 if armed == "away" else 1
+            elif arm_statuses and all(s == "disarm" for s in arm_statuses):
+                status = 0
+            else:
+                # No subsystem, or a value we cannot read: not "disarmed".
+                raise NexecurError(
+                    f"Alarm status response has no known arming state: {arm_statuses}"
+                )
 
-                    # Extract sub-devices: zones, keypads, sirens
-                    zone_list = alarm_host_status.get("ZoneList", [])
-                    raw_data["zones"] = [z.get("Zone", {}) for z in zone_list if z.get("Zone")]
+            # Extract sub-devices: zones, keypads, sirens
+            zone_list = alarm_host_status.get("ZoneList", [])
+            raw_data["zones"] = [z.get("Zone", {}) for z in zone_list if z.get("Zone")]
 
-                    ex_dev_status = alarm_host_status.get("ExDevStatus", {})
-                    keypad_list = ex_dev_status.get("KeypadList", [])
-                    raw_data["keypads"] = [k.get("Keypad", {}) for k in keypad_list if k.get("Keypad")]
+            ex_dev_status = alarm_host_status.get("ExDevStatus", {})
+            keypad_list = ex_dev_status.get("KeypadList", [])
+            raw_data["keypads"] = [k.get("Keypad", {}) for k in keypad_list if k.get("Keypad")]
 
-                    siren_list = ex_dev_status.get("SirenList", [])
-                    raw_data["sirens"] = [s.get("Siren", {}) for s in siren_list if s.get("Siren")]
+            siren_list = ex_dev_status.get("SirenList", [])
+            raw_data["sirens"] = [s.get("Siren", {}) for s in siren_list if s.get("Siren")]
 
-                    # Extract base station data (HostStatus, CommuniStatus, BatteryList)
-                    host_status = alarm_host_status.get("HostStatus", {})
-                    if host_status:
-                        raw_data["HostStatus"] = host_status
+            # Extract base station data (HostStatus, CommuniStatus, BatteryList)
+            host_status = alarm_host_status.get("HostStatus", {})
+            if host_status:
+                raw_data["HostStatus"] = host_status
 
-                    communi_status = alarm_host_status.get("CommuniStatus", {})
-                    if communi_status:
-                        raw_data["CommuniStatus"] = communi_status
+            communi_status = alarm_host_status.get("CommuniStatus", {})
+            if communi_status:
+                raw_data["CommuniStatus"] = communi_status
 
-                    battery_list = alarm_host_status.get("BatteryList", [])
-                    if battery_list:
-                        raw_data["BatteryList"] = battery_list
+            battery_list = alarm_host_status.get("BatteryList", [])
+            if battery_list:
+                raw_data["BatteryList"] = battery_list
 
-                    _LOGGER.debug(
-                        "Parsed alarm status: %d, zones: %d, keypads: %d, sirens: %d",
-                        status,
-                        len(raw_data["zones"]),
-                        len(raw_data["keypads"]),
-                        len(raw_data["sirens"]),
-                    )
-                    parsed_successfully = True
-            except (json.JSONDecodeError, KeyError) as err:
-                _LOGGER.warning("Could not parse status response: %s - returning last known state", err)
-                return self._get_last_known_or_default_state()
-        else:
-            # API call failed - return last known state if available
-            _LOGGER.warning("Failed to get alarm status, returning last known state")
-            return self._get_last_known_or_default_state()
+            _LOGGER.debug(
+                "Parsed alarm status: %d, zones: %d, keypads: %d, sirens: %d",
+                status,
+                len(raw_data["zones"]),
+                len(raw_data["keypads"]),
+                len(raw_data["sirens"]),
+            )
+        except (json.JSONDecodeError, KeyError, AttributeError, TypeError) as err:
+            raise NexecurError(f"Could not parse status response: {err}") from err
 
         # Hikvision panels typically support both modes
-        new_state = NexecurState(
+        return NexecurState(
             status=status,
             panel_sp1_available=True,
             panel_sp2_available=True,
             raw=raw_data,
         )
-        
-        # Store this as the last known valid state (only if we successfully parsed the response)
-        if parsed_successfully:
-            self._last_known_state = new_state
-        
-        return new_state
 
     async def async_get_sub_devices(self) -> Dict[str, List[Dict[str, Any]]]:
-        """Fetch all sub-devices (zones, keypads, sirens) with pagination."""
+        """Fetch all sub-devices (zones, keypads, sirens) with pagination.
+
+        Raises NexecurError on any failure: a partial or empty list would make
+        every missing detector look removed from the alarm, and deletable.
+        """
         if not self._session_id:
             await self.async_ensure_session()
 
         if not self._current_device_serial:
-            return {"zones": [], "keypads": [], "sirens": []}
+            raise NexecurError("Sub-devices unavailable: no device serial")
 
         all_zones: List[Dict[str, Any]] = []
         all_keypads: List[Dict[str, Any]] = []
@@ -738,13 +732,12 @@ class NexecurHikvisionClient:
             )
 
             if not success:
-                _LOGGER.warning("Failed to fetch sub-devices page at position %d", position)
-                break
+                raise NexecurError(f"Failed to fetch sub-devices page at position {position}")
 
             try:
                 json_match = re.search(r"\r\n\r\n({.*})", raw_response, re.DOTALL)
                 if not json_match:
-                    break
+                    raise NexecurError("Sub-devices response has no JSON body")
 
                 data = json.loads(json_match.group(1))
                 alarm_host_status = data.get("AlarmHostStatus", {})
@@ -785,9 +778,8 @@ class NexecurHikvisionClient:
 
                 position += num_matches
 
-            except (json.JSONDecodeError, KeyError, AttributeError) as err:
-                _LOGGER.warning("Error parsing sub-devices response: %s", err)
-                break
+            except (json.JSONDecodeError, KeyError, AttributeError, TypeError) as err:
+                raise NexecurError(f"Error parsing sub-devices response: {err}") from err
 
         _LOGGER.debug(
             "Fetched sub-devices: %d zones, %d keypads, %d sirens",

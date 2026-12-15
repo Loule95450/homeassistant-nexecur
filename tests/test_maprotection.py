@@ -48,6 +48,9 @@ class _FakeResponse:
     async def json(self, content_type=None):
         return self._payload
 
+    async def text(self):
+        return ""
+
     def release(self):
         pass
 
@@ -465,3 +468,92 @@ def test_checkin_request_is_android_bytes():
     assert b"Europe/Paris" in payload
     # No longer the old Chrome-browser check-in.
     assert b"94.0.4606.51" not in payload
+
+
+# --- rejected login vs rejected token; preview host guard ------------------
+from nexecur_api import NexecurSessionError  # noqa: E402
+from nexecur_api_maprotection import API_BASE_URL  # noqa: E402
+
+
+async def test_rejected_login_is_not_a_session_error():
+    """Only this one may open re-authentication."""
+
+    class _AuthFail(_FakeSession):
+        def post(self, url, data=None, headers=None):
+            self.calls.append(("POST", url, data, headers))
+            return _FakeResponse(401, {"error": "invalid_grant"})
+
+    session = _AuthFail()
+    client = _client(session, site_id="SITE_A", refresh_token="RT")
+    with pytest.raises(NexecurAuthError) as excinfo:
+        await client.async_get_status()
+    assert not isinstance(excinfo.value, NexecurSessionError)
+    # Refresh token first, then the password: both rejected.
+    assert [c[2]["grant_type"] for c in session.calls] == ["refresh_token", "password"]
+
+
+async def test_api_401_is_a_session_error_and_the_next_call_logs_in_again():
+    session = _FakeSession(request_payload=SITES_RESPONSE, request_status=401)
+    client = _authed_client(session)
+    client._site_id = "SITE_A"
+    client._refresh_token = "RT"
+    with pytest.raises(NexecurSessionError):
+        await client.async_get_status()
+
+    session._request_status = 200
+    state = await client.async_get_status()
+    assert state.status == 1
+    # The retry went through a token refresh, not the password.
+    token_calls = [c for c in session.calls if c[0] == "POST"]
+    assert [c[2]["grant_type"] for c in token_calls] == ["refresh_token"]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://cdn.example.com/preview.jpg",
+        "http://web.maprotectionmaison.fr/preview.jpg",
+        "https://web.maprotectionmaison.fr.evil.example/preview.jpg",
+        "https://web.maprotectionmaison.fr@evil.example/preview.jpg",
+        "https://evil.example/?u=https://web.maprotectionmaison.fr/",
+    ],
+)
+async def test_fetch_bytes_sends_no_credentials_to_another_host(url):
+    session = _CamSession()
+    client = _authed_client(session)
+    assert await client.async_fetch_bytes(url) == b"JPEGBYTES"
+    assert session.calls[-1][3] == {}
+
+
+async def test_fetch_bytes_authenticates_on_the_api_host():
+    session = _CamSession()
+    client = _authed_client(session)
+    assert await client.async_fetch_bytes(API_BASE_URL + "/p.jpg") == b"JPEGBYTES"
+    headers = session.calls[-1][3]
+    assert headers["Authorization"] == "Bearer AT"
+    assert headers["telId"] == "phone123"
+
+
+@pytest.mark.parametrize(
+    "status, payload",
+    [
+        (400, {"error": "invalid_request"}),
+        (403, {"error": "temporarily_unavailable"}),
+        (403, {}),  # no Keycloak error at all, e.g. a proxy page
+        (400, None),
+        (200, {}),  # success without a token
+    ],
+)
+async def test_unusable_token_answer_is_not_a_rejected_login(status, payload):
+    class _Odd(_FakeSession):
+        def post(self, url, data=None, headers=None):
+            return _FakeResponse(status, payload)
+
+    client = _client(_Odd(), site_id="SITE_A")
+    with pytest.raises(NexecurConnectionError):
+        await client.async_login()
+
+
+async def test_fetch_bytes_ignores_a_malformed_url():
+    client = _authed_client(_CamSession())
+    assert await client.async_fetch_bytes("https://[bad/preview.jpg") is None

@@ -119,7 +119,7 @@ class TestHikvisionClient:
     async def test_login_invalid_credentials(self, client):
         """Test login with invalid credentials"""
         mock_response = {
-            "meta": {"code": "401", "message": "Invalid credentials"}
+            "meta": {"code": "1014", "message": "Invalid credentials"}
         }
         
         with patch.object(client, '_session_ensure', new_callable=AsyncMock) as mock_session:
@@ -441,10 +441,14 @@ class TestLoginErrorMapping:
     @pytest.mark.asyncio
     async def test_error_message_carries_the_numeric_code(self, client):
         """The numeric code is the diagnostic we were missing in the logs."""
-        with pytest.raises(NexecurAuthError) as excinfo:
+        from nexecur_api_hikvision import NexecurError
+
+        with pytest.raises(NexecurError) as excinfo:
             await client._handle_login_error("9999", "boom")
 
         assert "9999" in str(excinfo.value)
+        # An unlisted code is no proof that the password is wrong.
+        assert not isinstance(excinfo.value, NexecurAuthError)
 
 
 class TestSessionPersistence:
@@ -538,3 +542,188 @@ class TestSessionPersistence:
 
         client._async_refresh_session.assert_not_awaited()
         client.async_login.assert_awaited_once()
+
+
+from nexecur_api_hikvision import NexecurError  # noqa: E402
+
+
+class _Resp:
+    def __init__(self, status, payload=None):
+        self.status = status
+        self._payload = payload
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    def raise_for_status(self):
+        if self.status >= 400:
+            raise RuntimeError(f"HTTP {self.status}")
+
+    async def json(self):
+        if isinstance(self._payload, Exception):
+            raise self._payload
+        return self._payload
+
+
+class _Session:
+    closed = False
+
+    def __init__(self, *responses):
+        self._responses = list(responses)
+
+    def post(self, url, data=None, headers=None, timeout=None):
+        return self._responses.pop(0)
+
+
+BODY = 'HTTP/1.1 200 OK\r\n\r\n'
+
+
+class TestUnknownStateIsNeverReported:
+    """A failed or unreadable status must raise, never read as disarmed."""
+
+    @pytest.fixture
+    def client(self):
+        client = NexecurHikvisionClient(phone="0612345678", password="pw")
+        client._session_id = "s"
+        client._current_device_serial = "DSI123456"
+        return client
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("result", [
+        (False, ""),
+        (True, "HTTP/1.1 200 OK\r\n\r\n"),
+        (True, BODY + "{not json}"),
+        (True, BODY + '{"AlarmHostStatus":{}}'),
+        (True, BODY + '{"AlarmHostStatus":{"SubSysList":[]}}'),
+        (True, BODY + '{"AlarmHostStatus":{"SubSysList":[{"SubSys":{"arming":"weird"}}]}}'),
+        (True, BODY + '{"AlarmHostStatus":{"SubSysList":[{"SubSys":{"arming":"disarm"}},{"SubSys":{}}]}}'),
+    ])
+    async def test_get_status_raises(self, client, result):
+        with patch.object(client, '_execute_isapi_command', new_callable=AsyncMock) as mock_exec:
+            mock_exec.return_value = result
+            with pytest.raises(NexecurError):
+                await client.async_get_status()
+
+    @pytest.mark.asyncio
+    async def test_failure_after_a_good_read_does_not_replay_the_old_state(self, client):
+        good = BODY + '{"AlarmHostStatus":{"SubSysList":[{"SubSys":{"arming":"away"}}]}}'
+        with patch.object(client, '_execute_isapi_command', new_callable=AsyncMock) as mock_exec:
+            mock_exec.side_effect = [(True, good), (False, "")]
+            assert (await client.async_get_status()).status == 2
+            with pytest.raises(NexecurError):
+                await client.async_get_status()
+
+    @pytest.mark.asyncio
+    async def test_armed_subsystem_wins_over_an_unknown_one(self, client):
+        body = BODY + '{"AlarmHostStatus":{"SubSysList":[{"SubSys":{"arming":"weird"}},{"SubSys":{"arming":"stay"}}]}}'
+        with patch.object(client, '_execute_isapi_command', new_callable=AsyncMock) as mock_exec:
+            mock_exec.return_value = (True, body)
+            assert (await client.async_get_status()).status == 1
+
+    @pytest.mark.asyncio
+    async def test_no_device_serial_raises(self, client):
+        client._current_device_serial = ""
+        with pytest.raises(NexecurError):
+            await client.async_get_status()
+        with pytest.raises(NexecurError):
+            await client.async_get_sub_devices()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("result", [
+        (False, ""),
+        (True, "HTTP/1.1 200 OK\r\n\r\n"),
+        (True, BODY + "{not json}"),
+    ])
+    async def test_get_sub_devices_raises_instead_of_empty_lists(self, client, result):
+        with patch.object(client, '_execute_isapi_command', new_callable=AsyncMock) as mock_exec:
+            mock_exec.return_value = result
+            with pytest.raises(NexecurError):
+                await client.async_get_sub_devices()
+
+    @pytest.mark.asyncio
+    async def test_get_sub_devices_raises_on_a_failed_later_page(self, client):
+        page = BODY + json.dumps({"AlarmHostStatus": {
+            "ZoneList": [{"Zone": {"id": 1}}],
+            "pagingQueryResult": {"searchID": "x", "numOfMatches": 1, "totalMatches": 5},
+        }})
+        with patch.object(client, '_execute_isapi_command', new_callable=AsyncMock) as mock_exec:
+            mock_exec.side_effect = [(True, page), (False, "")]
+            with pytest.raises(NexecurError):
+                await client.async_get_sub_devices()
+
+
+class TestIsapiTunnelFailures:
+    """The tunnel must not turn a failure into an answer."""
+
+    @pytest.fixture
+    def client(self):
+        client = NexecurHikvisionClient(phone="0612345678", password="pw")
+        client._session_id = "s"
+        return client
+
+    @pytest.mark.asyncio
+    async def test_transport_error_raises(self, client):
+        client._session = _Session(_Resp(500))
+        with pytest.raises(NexecurError) as excinfo:
+            await client._send_isapi("DSI", "POST", "/x")
+        assert not isinstance(excinfo.value, NexecurAuthError)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", [
+        NexecurAuthError("Login failed [1014]"),
+        NexecurAccountLockedError("locked"),
+        NexecurMfaRequired("enrol"),
+    ])
+    async def test_rejected_relogin_reaches_the_caller(self, client, error):
+        client._session = _Session(_Resp(401))
+        client.async_ensure_session = AsyncMock(side_effect=error)
+        with pytest.raises(type(error)):
+            await client._send_isapi("DSI", "POST", "/x")
+        client.async_ensure_session.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_expired_session_is_renewed_once_then_retried(self, client):
+        client._session = _Session(_Resp(401), _Resp(200, {"meta": {"code": 200}}))
+        client.async_ensure_session = AsyncMock()
+        assert await client._send_isapi("DSI", "POST", "/x") == {"meta": {"code": 200}}
+
+    @pytest.mark.asyncio
+    async def test_unusable_login_answer_is_not_a_rejected_password(self, client):
+        client._session = _Session(_Resp(200, {"meta": {"code": "200"}}))  # no loginSession
+        with pytest.raises(NexecurError) as excinfo:
+            await client.async_login()
+        assert not isinstance(excinfo.value, NexecurAuthError)
+
+    @pytest.mark.asyncio
+    async def test_login_does_not_log_the_account(self, client, caplog):
+        import logging
+
+        client._session = _Session(_Resp(200, {"meta": {"code": "1014", "message": "x"}}))
+        with caplog.at_level(logging.DEBUG), pytest.raises(NexecurAuthError):
+            await client.async_login()
+        assert "0612345678" not in caplog.text
+
+
+class TestRefreshOutage:
+    @pytest.mark.asyncio
+    async def test_unreachable_cloud_keeps_the_session_and_sends_no_password(self):
+        client = NexecurHikvisionClient(
+            phone="0612345678", password="pw", session_id="s", rf_session_id="rf"
+        )
+
+        class _Down:
+            closed = False
+
+            def put(self, *args, **kwargs):
+                raise OSError("network down")
+
+        client._session = _Down()
+        client.async_login = AsyncMock()
+        with pytest.raises(NexecurError) as excinfo:
+            await client.async_ensure_session()
+        assert not isinstance(excinfo.value, NexecurAuthError)
+        client.async_login.assert_not_awaited()
+        assert client.rf_session_id == "rf"

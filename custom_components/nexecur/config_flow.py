@@ -124,6 +124,29 @@ MAPROTECTION_SCHEMA = vol.Schema(
     }
 )
 
+# Re-auth: Videofied site code, checked against the stored site id
+REAUTH_VIDEOFIED_SCHEMA = vol.Schema(
+    {
+        vol.Required(CONF_PASSWORD): SECRET,
+    }
+)
+
+# Re-auth: Hikvision account and password (empty password = keep the stored one)
+REAUTH_HIKVISION_SCHEMA = vol.Schema(
+    {
+        vol.Required(CONF_ACCOUNT): str,
+        vol.Optional(CONF_PASSWORD): SECRET,
+    }
+)
+
+# Re-auth: Ma Protection username and password (empty password = keep the stored one)
+REAUTH_MAPROTECTION_SCHEMA = vol.Schema(
+    {
+        vol.Required(CONF_USERNAME): str,
+        vol.Optional(CONF_PASSWORD): SECRET,
+    }
+)
+
 # Re-auth: enrol this terminal with the code received by SMS
 REAUTH_SCHEMA = vol.Schema(
     {
@@ -183,6 +206,9 @@ class NexecurConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         # One-shot guard: only request a Ma Protection authorization SMS once
         # per re-authentication flow.
         self._auth_sms_sent = False
+        # Credentials typed during re-authentication; stored on the entry only
+        # once the whole flow has succeeded.
+        self._reauth_data: dict = {}
 
     async def async_step_user(self, user_input=None):
         """Step 1: Choose alarm version."""
@@ -527,27 +553,213 @@ class NexecurConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Handle re-authentication triggered by ConfigEntryAuthFailed."""
         self._enrolment_code_sent = False
         self._auth_sms_sent = False
+        self._reauth_data = {}
         entry = self.hass.config_entries.async_get_entry(self.context["entry_id"])
-        if (
-            entry is not None
-            and entry.data.get(CONF_ALARM_VERSION) == ALARM_VERSION_MAPROTECTION
-        ):
-            # Ma Protection re-authorizes with an SMS link, not a code:
-            # the Hikvision enrolment step below would ask for the wrong thing.
-            return await self.async_step_reauth_maprotection()
-        return await self.async_step_reauth_confirm()
+        version = (
+            entry.data.get(CONF_ALARM_VERSION, ALARM_VERSION_VIDEOFIED)
+            if entry is not None
+            else ALARM_VERSION_HIKVISION
+        )
+        # Always ask for the credentials first: the flow cannot tell why the
+        # login was refused, and replaying the stored ones by itself is what
+        # gets an account locked. Each app then continues with its own step
+        # (SMS link for Ma Protection, enrolment code for Hikvision).
+        if version == ALARM_VERSION_MAPROTECTION:
+            return await self.async_step_reauth_maprotection_credentials()
+        if version == ALARM_VERSION_VIDEOFIED:
+            return await self.async_step_reauth_videofied()
+        return await self.async_step_reauth_hikvision()
+
+    async def _async_save_and_reload(self, entry, data) -> None:
+        """Store re-entered credentials on the entry and reload it once.
+
+        A loaded entry already reloads itself when its configuration changes
+        (see _async_update_listener); reloading here too would log in twice.
+        """
+        from . import _reload_signature
+
+        before = _reload_signature(entry)
+        loaded = entry.state is config_entries.ConfigEntryState.LOADED
+        self.hass.config_entries.async_update_entry(entry, data=data)
+        if not (loaded and _reload_signature(entry) != before):
+            await self.hass.config_entries.async_reload(entry.entry_id)
+
+    async def async_step_reauth_videofied(self, user_input=None):
+        """Ask again for the Videofied site code, for the stored site id."""
+        entry = self.hass.config_entries.async_get_entry(self.context["entry_id"])
+        errors = {}
+        if user_input is not None:
+            client = NexecurClient(
+                session=async_get_clientsession(self.hass),
+                id_site=entry.data[CONF_ID_SITE],
+                password=user_input[CONF_PASSWORD],
+                device_name=entry.data.get(CONF_DEVICE_NAME, "Home Assistant"),
+            )
+            try:
+                await client.async_login()
+            except NexecurAccountLockedError:
+                errors["base"] = "account_locked"
+            except NexecurAuthError:
+                errors["base"] = "auth"
+            except NexecurUnavailableError:
+                # Nothing proves the code is wrong: the service or the panel is down.
+                errors["base"] = "service_unavailable"
+            except Exception:
+                errors["base"] = "unknown"
+            else:
+                await self._async_save_and_reload(
+                    entry,
+                    {**entry.data, CONF_PASSWORD: user_input[CONF_PASSWORD]},
+                )
+                return self.async_abort(reason="reauth_successful")
+
+        return self.async_show_form(
+            step_id="reauth_videofied",
+            data_schema=REAUTH_VIDEOFIED_SCHEMA,
+            errors=errors,
+            description_placeholders={"id_site": str(entry.data.get(CONF_ID_SITE, ""))},
+        )
+
+    def _reauth_hikvision_client(self, entry):
+        """Build a Hikvision client from the entry and the re-entered password."""
+        from .nexecur_api_hikvision import NexecurHikvisionClient
+
+        data = {**entry.data, **self._reauth_data}
+        return NexecurHikvisionClient(
+            session=async_get_clientsession(self.hass),
+            phone=data.get(CONF_ACCOUNT)
+            or data.get(CONF_PHONE)
+            or data.get(CONF_EMAIL, ""),
+            password=data[CONF_PASSWORD],
+            country_code=data.get(CONF_COUNTRY_CODE, "33"),
+            ssid=data.get(CONF_SSID, ""),
+            device_name=data.get(CONF_DEVICE_NAME, "Home Assistant"),
+            # Enrol the very feature code the code was issued for.
+            feature_code=data.get(CONF_FEATURE_CODE),
+        )
+
+    async def async_step_reauth_hikvision(self, user_input=None):
+        """Ask again for the Hikvision account and password, then sign in.
+
+        The account identifies the entry and its entities, so it is only
+        confirmed here. When the cloud then wants this terminal enrolled, the
+        flow continues with the SMS code step.
+        """
+        from .nexecur_api_hikvision import (
+            NexecurAccountLockedError as HikLockedError,
+            NexecurAuthError as HikAuthError,
+            NexecurError as HikError,
+            NexecurMfaRequired,
+        )
+
+        entry = self.hass.config_entries.async_get_entry(self.context["entry_id"])
+        account = (
+            entry.data.get(CONF_ACCOUNT)
+            or entry.data.get(CONF_PHONE)
+            or entry.data.get(CONF_EMAIL, "")
+        )
+        errors = {}
+        if user_input is not None:
+            if user_input[CONF_ACCOUNT].strip() != account:
+                errors["base"] = "wrong_account"
+            else:
+                self._reauth_data = {}
+                if user_input.get(CONF_PASSWORD):
+                    self._reauth_data[CONF_PASSWORD] = user_input[CONF_PASSWORD]
+                client = self._reauth_hikvision_client(entry)
+                try:
+                    await client.async_login()
+                except NexecurMfaRequired:
+                    return await self.async_step_reauth_confirm()
+                except HikLockedError:
+                    errors["base"] = "account_locked"
+                except HikAuthError:
+                    errors["base"] = "auth"
+                except HikError:
+                    errors["base"] = "service_unavailable"
+                except Exception:
+                    errors["base"] = "unknown"
+                else:
+                    from . import hikvision_session_data
+
+                    await self._async_save_and_reload(
+                        entry,
+                        {
+                            **entry.data,
+                            **self._reauth_data,
+                            **hikvision_session_data(client),
+                        },
+                    )
+                    return self.async_abort(reason="reauth_successful")
+                finally:
+                    await client.async_close()
+
+        return self.async_show_form(
+            step_id="reauth_hikvision",
+            data_schema=self.add_suggested_values_to_schema(
+                REAUTH_HIKVISION_SCHEMA, {CONF_ACCOUNT: account}
+            ),
+            errors=errors,
+        )
 
     def _reauth_maprotection_client(self, entry):
-        """Build a Ma Protection client from the stored entry data."""
+        """Build a Ma Protection client from the entry and the re-entered credentials."""
+        data = {**entry.data, **self._reauth_data}
         return NexecurMaProtectionClient(
-            username=entry.data[CONF_USERNAME],
-            password=entry.data[CONF_PASSWORD],
-            phone_id=entry.data[CONF_PHONE_ID],
-            site_id=entry.data.get(CONF_SITE_ID, ""),
-            client_secret=entry.data.get(CONF_CLIENT_SECRET, ""),
-            device_name=entry.data.get(CONF_DEVICE_NAME, "Home Assistant"),
+            username=data[CONF_USERNAME],
+            password=data[CONF_PASSWORD],
+            phone_id=data[CONF_PHONE_ID],
+            site_id=data.get(CONF_SITE_ID, ""),
+            client_secret=data.get(CONF_CLIENT_SECRET, ""),
+            device_name=data.get(CONF_DEVICE_NAME, "Home Assistant"),
             session=async_get_clientsession(self.hass),
-            refresh_token=entry.data.get(CONF_REFRESH_TOKEN, ""),
+            refresh_token=data.get(CONF_REFRESH_TOKEN, ""),
+        )
+
+    async def async_step_reauth_maprotection_credentials(self, user_input=None):
+        """Ask again for the Ma Protection username and password.
+
+        Once they are accepted, the flow continues with the device
+        authorization step (SMS link), which also covers a lost authorization.
+        """
+        entry = self.hass.config_entries.async_get_entry(self.context["entry_id"])
+        errors = {}
+        if user_input is not None:
+            username = user_input[CONF_USERNAME].strip()
+            changed = bool(user_input.get(CONF_PASSWORD)) or (
+                username != entry.data.get(CONF_USERNAME)
+            )
+            self._reauth_data = {CONF_USERNAME: username}
+            if user_input.get(CONF_PASSWORD):
+                self._reauth_data[CONF_PASSWORD] = user_input[CONF_PASSWORD]
+            client = self._reauth_maprotection_client(entry)
+            try:
+                if changed:
+                    # A still-valid refresh token would hide a wrong password:
+                    # have the typed credentials checked for real.
+                    await client.async_force_password_login()
+                else:
+                    await client.async_login()
+            except NexecurAuthError:
+                errors["base"] = "auth"
+            except NexecurError:
+                errors["base"] = "service_unavailable"
+            except Exception:
+                errors["base"] = "unknown"
+            else:
+                if client.refresh_token:
+                    self._reauth_data[CONF_REFRESH_TOKEN] = client.refresh_token
+                return await self.async_step_reauth_maprotection()
+            finally:
+                await client.async_close()
+
+        return self.async_show_form(
+            step_id="reauth_maprotection_credentials",
+            data_schema=self.add_suggested_values_to_schema(
+                REAUTH_MAPROTECTION_SCHEMA,
+                {CONF_USERNAME: entry.data.get(CONF_USERNAME, "")},
+            ),
+            errors=errors,
         )
 
     async def _reauth_maprotection_connect(self, entry):
@@ -563,13 +775,9 @@ class NexecurConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             sites = await client.async_get_sites()
         finally:
             await client.async_close()
-        if client.refresh_token and client.refresh_token != entry.data.get(
-            CONF_REFRESH_TOKEN
-        ):
-            self.hass.config_entries.async_update_entry(
-                entry,
-                data={**entry.data, CONF_REFRESH_TOKEN: client.refresh_token},
-            )
+        if client.refresh_token:
+            # Saved with the re-entered credentials once the flow succeeds.
+            self._reauth_data[CONF_REFRESH_TOKEN] = client.refresh_token
         return sites
 
     async def async_step_reauth_maprotection(self, user_input=None):
@@ -600,7 +808,9 @@ class NexecurConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     errors["base"] = "unknown"
                 else:
                     # Already authorized (204): nothing to approve, just reload.
-                    await self.hass.config_entries.async_reload(entry.entry_id)
+                    await self._async_save_and_reload(
+                        entry, {**entry.data, **self._reauth_data}
+                    )
                     return self.async_abort(reason="reauth_successful")
                 finally:
                     await client.async_close()
@@ -622,7 +832,9 @@ class NexecurConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     site.get("siteId") == entry.data.get(CONF_SITE_ID)
                     for site in sites
                 ):
-                    await self.hass.config_entries.async_reload(entry.entry_id)
+                    await self._async_save_and_reload(
+                        entry, {**entry.data, **self._reauth_data}
+                    )
                     return self.async_abort(reason="reauth_successful")
                 errors["base"] = "no_sites"
 
@@ -640,28 +852,13 @@ class NexecurConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         are preserved, so nothing has to be set up again.
         """
         from .nexecur_api_hikvision import (
-            NexecurHikvisionClient,
             NexecurAuthError as HikAuthError,
             NexecurMfaRequired,
         )
 
         entry = self.hass.config_entries.async_get_entry(self.context["entry_id"])
         errors = {}
-        account = (
-            entry.data.get(CONF_ACCOUNT)
-            or entry.data.get(CONF_PHONE)
-            or entry.data.get(CONF_EMAIL, "")
-        )
-        client = NexecurHikvisionClient(
-            session=async_get_clientsession(self.hass),
-            phone=account,
-            password=entry.data[CONF_PASSWORD],
-            country_code=entry.data.get(CONF_COUNTRY_CODE, "33"),
-            ssid=entry.data.get(CONF_SSID, ""),
-            device_name=entry.data.get(CONF_DEVICE_NAME, "Home Assistant"),
-            # Enrol the very feature code the code was issued for.
-            feature_code=entry.data.get(CONF_FEATURE_CODE),
-        )
+        client = self._reauth_hikvision_client(entry)
 
         try:
             if user_input is None:
@@ -686,11 +883,14 @@ class NexecurConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 else:
                     from . import hikvision_session_data
 
-                    self.hass.config_entries.async_update_entry(
+                    await self._async_save_and_reload(
                         entry,
-                        data={**entry.data, **hikvision_session_data(client)},
+                        {
+                            **entry.data,
+                            **self._reauth_data,
+                            **hikvision_session_data(client),
+                        },
                     )
-                    await self.hass.config_entries.async_reload(entry.entry_id)
                     return self.async_abort(reason="reauth_successful")
         finally:
             await client.async_close()

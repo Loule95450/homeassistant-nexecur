@@ -53,6 +53,35 @@
           "device_name": "Nom de l'appareil"
         }
       },
+      "reauth_videofied": {
+        "title": "Nexecur Videofied - Se reconnecter",
+        "description": "Nexecur a refusé la connexion de Home Assistant pour le site {id_site}. Saisissez de nouveau le code (PIN) de ce site. Vos entités, votre historique et vos automatisations sont conservés.",
+        "data": {
+          "password": "PIN / Mot de passe"
+        }
+      },
+      "reauth_hikvision": {
+        "title": "Nexecur Hikvision - Se reconnecter",
+        "description": "Le cloud Nexecur a refusé la connexion de Home Assistant. Confirmez votre compte et saisissez votre mot de passe. Si ce terminal doit être autorisé, un code de vérification vous sera demandé à l'étape suivante. Vos entités, votre historique et vos automatisations sont conservés.",
+        "data": {
+          "account": "Numéro de téléphone ou adresse email",
+          "password": "Mot de passe Cloud"
+        },
+        "data_description": {
+          "password": "Laissez vide pour conserver le mot de passe enregistré."
+        }
+      },
+      "reauth_maprotection_credentials": {
+        "title": "Ma Protection Maison - Se reconnecter",
+        "description": "Home Assistant doit se reconnecter à votre compte Ma Protection. Saisissez votre identifiant et votre mot de passe. L'autorisation de cet appareil est vérifiée à l'étape suivante. Vos entités, votre historique et vos automatisations sont conservés.",
+        "data": {
+          "username": "Identifiant (email)",
+          "password": "Mot de passe"
+        },
+        "data_description": {
+          "password": "Laissez vide pour conserver le mot de passe enregistré."
+        }
+      },
       "reauth_confirm": {
         "title": "Nexecur Hikvision - Autoriser ce terminal",
         "description": "Le cloud Nexecur ne reconnaît pas encore Home Assistant comme un appareil autorisé et a envoyé un code de vérification (par SMS ou par email, selon votre méthode de connexion).\n\nSaisissez ce code pour enregistrer Home Assistant une bonne fois pour toutes. Vos entités, votre historique et vos automatisations sont conservés.",
@@ -102,7 +131,8 @@
       "account_locked": "Le compte Nexecur est temporairement verrouillé. Patientez avant de réessayer.",
       "service_unavailable": "Le service Nexecur ou la centrale est indisponible. Réessayez plus tard.",
       "no_sites": "Aucun site n'est associé à ce compte.",
-      "device_pending": "Cet appareil n'est pas encore autorisé. Suivez le SMS reçu, puis réessayez."
+      "device_pending": "Cet appareil n'est pas encore autorisé. Suivez le SMS reçu, puis réessayez.",
+      "wrong_account": "Cet identifiant ne correspond pas à celui de cette intégration. Pour changer de compte ou de site, supprimez l'intégration puis ajoutez-la de nouveau."
     },
     "abort": {
       "reauth_successful": "Home Assistant est maintenant autorisé sur votre compte Nexecur."

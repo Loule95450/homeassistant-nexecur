@@ -56,6 +56,7 @@ from .nexecur_api_maprotection import (
     NexecurDeviceNotAuthorizedError,
     NexecurEmptySiteListError,
     NexecurMaProtectionClient,
+    async_mint_fcm_token,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -151,19 +152,11 @@ def _persist_maprotection_token(
 async def _async_register_maprotection_push(
     hass: HomeAssistant, entry: ConfigEntry, client: NexecurMaProtectionClient
 ) -> None:
-    """Give this device a push token so the backend keeps its authorization.
+    """Confirm this device's push token on /firebase/config, like the app does.
 
-    Best effort: the push channel is unused, so any failure (no FCM token, a
-    rejected /firebase/config) is logged and ignored. The token is obtained
-    once and persisted, then reused on every later login.
+    The identity is the native FCM token (phoneId), so there is nothing to
+    obtain here. Best effort: a rejected /firebase/config is logged and ignored.
     """
-    if client.fcm_credentials is None:
-        credentials = await client.async_obtain_fcm_credentials()
-        if not credentials:
-            return
-        hass.config_entries.async_update_entry(
-            entry, data={**entry.data, CONF_FCM_CREDENTIALS: credentials}
-        )
     try:
         await client.async_register_push()
     except NexecurError as err:
@@ -218,19 +211,50 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             account[:4] + "***" if account else "",
         )
     elif alarm_version == ALARM_VERSION_MAPROTECTION:
+        phone_id = entry.data[CONF_PHONE_ID]
+        fcm_credentials = entry.data.get(CONF_FCM_CREDENTIALS)
+        newly_minted = False
+        if ":" not in phone_id:
+            # Legacy uuid4 id: upgrade to a native-Android FCM token, the only
+            # record shape the backend keeps through its nightly cleanup. The new
+            # id is unauthorized, so the user does one SMS re-auth (below).
+            minted = await async_mint_fcm_token(session)
+            if minted:
+                phone_id = minted["token"]
+                fcm_credentials = minted
+                newly_minted = True
+                hass.config_entries.async_update_entry(
+                    entry,
+                    data={
+                        **entry.data,
+                        CONF_PHONE_ID: phone_id,
+                        CONF_FCM_CREDENTIALS: minted,
+                    },
+                )
+            else:
+                _LOGGER.debug(
+                    "Ma Protection native-token upgrade deferred: mint failed"
+                )
         client = NexecurMaProtectionClient(
             username=entry.data[CONF_USERNAME],
             password=entry.data[CONF_PASSWORD],
-            phone_id=entry.data[CONF_PHONE_ID],
+            phone_id=phone_id,
             site_id=entry.data[CONF_SITE_ID],
             client_secret=entry.data.get(CONF_CLIENT_SECRET, ""),
             device_name=entry.data.get(CONF_DEVICE_NAME, "Home Assistant"),
             session=session,
             refresh_token=entry.data.get(CONF_REFRESH_TOKEN, ""),
-            fcm_credentials=entry.data.get(CONF_FCM_CREDENTIALS),
+            fcm_credentials=fcm_credentials,
         )
         try:
             await client.async_login()
+            if newly_minted:
+                # The new id is not authorized yet: send the SMS and open
+                # re-authentication now instead of waiting for the first empty
+                # /sites to trigger it minutes later.
+                await client.async_request_device_authorization()
+        except NexecurDeviceNotAuthorizedError as err:
+            raise ConfigEntryAuthFailed(str(err)) from err
         except NexecurAuthError as err:
             # Credentials or session rejected: offer re-authentication (ask for
             # a new SMS-link authorization) instead of failing permanently.
@@ -238,6 +262,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         except NexecurError as err:
             raise ConfigEntryNotReady(str(err)) from err
         _persist_maprotection_token(hass, entry, client)
+        # The app runs a version-compatibility check at startup; mirror it so the
+        # request sequence matches. Best effort (swallows its own errors).
+        await client.async_check_version()
         await _async_register_maprotection_push(hass, entry, client)
         _LOGGER.debug(
             "Nexecur Ma Protection setup: token=%s site=%s",

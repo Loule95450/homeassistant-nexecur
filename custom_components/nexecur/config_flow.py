@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import uuid
-
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
@@ -30,6 +28,7 @@ from .const import (
     CONF_CLIENT_SECRET,
     CONF_PHONE_ID,
     CONF_REFRESH_TOKEN,
+    CONF_FCM_CREDENTIALS,
     ALARM_VERSION_VIDEOFIED,
     ALARM_VERSION_HIKVISION,
     ALARM_VERSION_MAPROTECTION,
@@ -47,6 +46,7 @@ from .nexecur_api import (
 from .nexecur_api_maprotection import (
     NexecurMaProtectionClient,
     NexecurDeviceNotAuthorizedError,
+    async_mint_fcm_token,
 )
 
 # Masked input: secrets must not show in clear text while typed or in screenshots.
@@ -378,8 +378,24 @@ class NexecurConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Step 2c: Configure a Ma Protection account."""
         errors = {}
         if user_input is not None:
-            # Keep the credentials and the generated (stable) phoneId so the
-            # device-authorization retry step can reconnect without re-asking.
+            # The device identity is a native-Android FCM token: mint it once so
+            # every request matches the Android app. A hex fallback would be the
+            # very record the backend purges nightly, so fail instead of using one.
+            if not self._data.get(CONF_PHONE_ID):
+                minted = await async_mint_fcm_token(
+                    async_get_clientsession(self.hass)
+                )
+                if not minted:
+                    errors["base"] = "service_unavailable"
+                    return self.async_show_form(
+                        step_id="maprotection",
+                        data_schema=MAPROTECTION_SCHEMA,
+                        errors=errors,
+                    )
+                self._data[CONF_PHONE_ID] = minted["token"]
+                self._data[CONF_FCM_CREDENTIALS] = minted
+            # Keep the credentials and the minted phoneId so the device-
+            # authorization retry step can reconnect without re-asking.
             self._data.update(
                 {
                     CONF_USERNAME: user_input[CONF_USERNAME],
@@ -389,7 +405,6 @@ class NexecurConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     CONF_DEVICE_NAME: user_input.get(
                         CONF_DEVICE_NAME, "Home Assistant"
                     ),
-                    CONF_PHONE_ID: self._data.get(CONF_PHONE_ID) or uuid.uuid4().hex,
                 }
             )
             if user_input.get(CONF_DISARM_CODE):

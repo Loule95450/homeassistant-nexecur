@@ -206,6 +206,11 @@ reload the integration.
 The details of each version are on the
 [Releases](https://github.com/Loule95450/homeassistant-nexecur/releases) page.
 
+- **5.1.8** — Ma Protection Maison: the integration now presents itself to the
+  service exactly like the Android app (same device identifier and same
+  requests), so the account keeps recognising it. Another attempt at removing the
+  nightly disconnection (around 4 a.m.). The update needs **one last SMS
+  authorisation** (the device identifier changes), then nothing more to redo.
 - **5.1.7** — Ma Protection Maison: the integration now registers with the
   service the way the mobile app does, so the device keeps its authorisation.
   This targets the nightly disconnection (around 4 a.m.) that left the alarm

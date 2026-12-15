@@ -53,6 +53,35 @@
           "device_name": "Device name"
         }
       },
+      "reauth_videofied": {
+        "title": "Nexecur Videofied - Sign in again",
+        "description": "Nexecur refused the Home Assistant sign-in for site {id_site}. Enter the code (PIN) of that site again. Your entities, history and automations are preserved.",
+        "data": {
+          "password": "PIN / Password"
+        }
+      },
+      "reauth_hikvision": {
+        "title": "Nexecur Hikvision - Sign in again",
+        "description": "The Nexecur cloud refused the Home Assistant sign-in. Confirm your account and enter your password. If this terminal has to be authorised, a verification code is asked for in the next step. Your entities, history and automations are preserved.",
+        "data": {
+          "account": "Phone number or email address",
+          "password": "Cloud password"
+        },
+        "data_description": {
+          "password": "Leave empty to keep the stored password."
+        }
+      },
+      "reauth_maprotection_credentials": {
+        "title": "Ma Protection Maison - Sign in again",
+        "description": "Home Assistant has to sign in to your Ma Protection account again. Enter your username and password. This device's authorisation is checked in the next step. Your entities, history and automations are preserved.",
+        "data": {
+          "username": "Username (email)",
+          "password": "Password"
+        },
+        "data_description": {
+          "password": "Leave empty to keep the stored password."
+        }
+      },
       "reauth_confirm": {
         "title": "Nexecur Hikvision - Authorise this terminal",
         "description": "The Nexecur cloud does not recognise Home Assistant as an authorised device yet and has sent a verification code (by SMS or email, depending on your login method).\n\nEnter that code to enrol Home Assistant once and for all. Your entities, history and automations are preserved.",
@@ -102,7 +131,8 @@
       "account_locked": "The Nexecur account is temporarily locked. Wait before trying again.",
       "service_unavailable": "The Nexecur service or the panel is unavailable. Try again later.",
       "no_sites": "No site is associated with this account.",
-      "device_pending": "This device is not authorised yet. Follow the SMS you received, then try again."
+      "device_pending": "This device is not authorised yet. Follow the SMS you received, then try again.",
+      "wrong_account": "This identifier does not match the one this integration was set up with. To switch account or site, remove the integration and add it again."
     },
     "abort": {
       "reauth_successful": "Home Assistant is now authorised on your Nexecur account."

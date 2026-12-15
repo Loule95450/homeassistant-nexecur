@@ -210,6 +210,12 @@ cycle, ou rechargez l'intégration.
 Le détail de chaque version est sur la page
 [Releases](https://github.com/Loule95450/homeassistant-nexecur/releases).
 
+- **5.2.0** — Les trois applications : gestion des erreurs plus fiable. Après un
+  changement de mot de passe ou de code, l'intégration **cesse de réessayer** et
+  propose de se reconnecter, au lieu de boucler et risquer de bloquer le compte.
+  Pendant une panne du service, l'alarme passe **« indisponible »** au lieu
+  d'afficher un état figé ou « désarmé » par erreur. Corrections demandées pour
+  l'entrée au catalogue HACS.
 - **5.1.8** — Ma Protection Maison : l'intégration se présente désormais au
   service exactement comme l'application Android (même identifiant d'appareil et
   mêmes requêtes), pour que le compte continue de la reconnaître. Nouvelle

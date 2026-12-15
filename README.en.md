@@ -206,6 +206,11 @@ reload the integration.
 The details of each version are on the
 [Releases](https://github.com/Loule95450/homeassistant-nexecur/releases) page.
 
+- **5.2.0** — All three apps: more reliable error handling. After a password or
+  code change, the integration **stops retrying** and offers to sign in again,
+  instead of looping and risking an account lock. During a service outage the
+  alarm becomes **"unavailable"** rather than showing a stale or wrongly
+  "disarmed" state. Fixes requested for the HACS marketplace listing.
 - **5.1.8** — Ma Protection Maison: the integration now presents itself to the
   service exactly like the Android app (same device identifier and same
   requests), so the account keeps recognising it. Another attempt at removing the

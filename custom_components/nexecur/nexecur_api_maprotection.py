@@ -30,6 +30,7 @@ import logging
 import os
 import time
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 from aiohttp import ClientError, ClientSession
 
@@ -38,6 +39,7 @@ try:  # package import in Home Assistant
         NexecurAuthError,
         NexecurConnectionError,
         NexecurError,
+        NexecurSessionError,
         NexecurState,
         NexecurUnavailableError,
     )
@@ -46,6 +48,7 @@ except ImportError:  # flat import in the test suite
         NexecurAuthError,
         NexecurConnectionError,
         NexecurError,
+        NexecurSessionError,
         NexecurState,
         NexecurUnavailableError,
     )
@@ -63,6 +66,9 @@ CLIENT_ID = "nx-api"
 # Android apps. Required: Keycloak rejects the token request without it.
 CLIENT_SECRET = "e614f1e4-959d-4d64-859b-5d420b579850"
 OAUTH_SCOPE = "offline_access"
+# Keycloak error codes that mean the password, the refresh token or the client
+# secret was refused. Any other named error is not about the credentials.
+CREDENTIAL_ERRORS = {"invalid_grant", "invalid_client", "unauthorized_client"}
 # White-label brand sent on every API call (the apps are Crédit Agricole /
 # "productionCa" builds). The backend rejects calls without it.
 BRANDING = "CA"
@@ -522,13 +528,11 @@ class NexecurMaProtectionClient:
                         # which could echo the form): "unauthorized_client" means
                         # a wrong client/secret, "invalid_grant" wrong password.
                         detail = ""
+                        error = ""
                         try:
                             err_body = await resp.json(content_type=None)
-                            detail = (
-                                err_body.get("error_description")
-                                or err_body.get("error")
-                                or ""
-                            )
+                            error = err_body.get("error") or ""
+                            detail = err_body.get("error_description") or error
                         except (ValueError, AttributeError):
                             detail = ""
                         _LOGGER.debug(
@@ -536,6 +540,18 @@ class NexecurMaProtectionClient:
                             resp.status,
                             detail,
                         )
+                        if error not in CREDENTIAL_ERRORS and (
+                            error or resp.status != 401
+                        ):
+                            # Keycloak names another cause, or the answer is
+                            # not Keycloak's at all (proxy page, empty 400 or
+                            # 403): not a verdict on the password, so never
+                            # ask the user for a new one. A bare 401 still is.
+                            raise NexecurConnectionError(
+                                f"Token endpoint refused the request "
+                                f"(HTTP {resp.status})"
+                                + (f": {error}" if error else "")
+                            )
                         raise NexecurAuthError(
                             f"Authentication rejected (HTTP {resp.status})"
                             + (f": {detail}" if detail else "")
@@ -555,7 +571,8 @@ class NexecurMaProtectionClient:
 
         token = payload.get("access_token")
         if not token:
-            raise NexecurAuthError("No access token returned")
+            # A success without a token is a malformed answer, not a rejection.
+            raise NexecurConnectionError("No access token returned")
         self._access_token = token
         self._access_expiry = time.monotonic() + float(payload.get("expires_in", 300))
         if payload.get("refresh_token"):
@@ -625,7 +642,9 @@ class NexecurMaProtectionClient:
                             resp.status,
                             body,
                         )
-                        raise NexecurAuthError(f"{path} rejected the session")
+                        # Not a verdict on the password: the next call logs
+                        # in again, and only a rejected login is one.
+                        raise NexecurSessionError(f"{path} rejected the session")
                     if resp.status < 200 or resp.status >= 300:
                         body = (await resp.text())[:300]
                         _LOGGER.debug(
@@ -738,12 +757,27 @@ class NexecurMaProtectionClient:
         return data if isinstance(data, dict) else {}
 
     async def async_fetch_bytes(self, url: str) -> Optional[bytes]:
-        """Fetch a still-image URL with the authenticated headers."""
-        await self._ensure_token()
+        """Fetch a still-image URL, authenticated only on the API's own host.
+
+        The URL comes from an API response: anywhere else (another host, or
+        plain http) the access token and device identity must not be sent.
+        """
+        try:
+            target = urlsplit(url)
+            trusted = (
+                target.scheme == "https"
+                and target.hostname == urlsplit(API_BASE_URL).hostname
+            )
+        except ValueError:
+            return None
+        headers: Dict[str, str] = {}
+        if trusted:
+            await self._ensure_token()
+            headers = self._headers()
         session = await self._session_ensure()
         try:
             async with asyncio.timeout(REQUEST_TIMEOUT):
-                async with session.get(url, headers=self._headers()) as resp:
+                async with session.get(url, headers=headers) as resp:
                     if resp.status < 200 or resp.status >= 300:
                         resp.release()
                         return None
@@ -803,7 +837,7 @@ class NexecurMaProtectionClient:
                     if resp.status in (401, 403):
                         resp.release()
                         self._access_token = ""
-                        raise NexecurAuthError("Device authorization rejected the session")
+                        raise NexecurSessionError("Device authorization rejected the session")
                     resp.release()
                     raise NexecurConnectionError(
                         f"HTTP {resp.status} from {PHONE_AUTH_PATH}"

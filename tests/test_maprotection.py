@@ -66,7 +66,9 @@ class _FakeSession:
             "refresh_token": "RT2",
         }
 
-    def request(self, method, url, json=None, params=None, headers=None):
+    def request(
+        self, method, url, json=None, params=None, headers=None, skip_auto_headers=None
+    ):
         self.calls.append((method, url, json, headers, params))
         return _FakeResponse(self._request_status, self._request_payload)
 
@@ -145,17 +147,41 @@ async def test_get_status_reads_configured_site():
     assert state.status == 3  # NIGHT
     assert state.panel_sp2_available is True
     method, url, _, headers, params = session.calls[-1]
-    assert method == "GET" and url.endswith("/sites")
+    url = str(url)
+    assert method == "GET"
     # API host the apps actually use (not front.maprotectionmaison.fr).
-    assert url.startswith("https://web.maprotectionmaison.fr/")
-    assert headers["phoneId"] == "phone123"
+    assert url.startswith("https://web.maprotectionmaison.fr/sites?")
     assert headers["Authorization"] == "Bearer AT"
     # White-label brand header the backend requires.
     assert headers["branding"] == BRANDING
     # Device id header the apps send on every call.
     assert headers["telId"] == "phone123"
-    # The app also sends phoneId as a query param on the site list.
-    assert params == {"phoneId": "phone123"}
+    # The Android app sends only Authorization/branding/telId (+ okhttp UA);
+    # a phoneId or platform header would mark the record as a non-native client.
+    assert "phoneId" not in headers
+    assert "platform" not in headers
+    assert headers["User-Agent"] == "okhttp/4.12.0"
+    # The app sends phoneId as a pre-encoded query, not an aiohttp param.
+    assert "phoneId=phone123" in url
+    assert params is None
+
+
+async def test_get_sites_percent_encodes_token_colon():
+    # A native token contains ":"; the app sends it as %3A, so match byte-for-byte.
+    session = _FakeSession(request_payload=SITES_RESPONSE)
+    client = NexecurMaProtectionClient(
+        username="u@example.com",
+        password="secret",
+        phone_id="feZ9:APA91bXYZ",
+        site_id="SITE_B",
+        session=session,
+    )
+    client._access_token = "AT"
+    client._access_expiry = time.monotonic() + 1000
+    await client.async_get_sites()
+    url = str(session.calls[-1][1])
+    assert "phoneId=feZ9%3AAPA91bXYZ" in url
+    assert ":APA91bXYZ" not in url
 
 
 async def test_get_status_missing_site_raises():
@@ -342,7 +368,7 @@ class _PhoneAuthSession(_FakeSession):
         self._auth_status = status
         self._auth_payload = payload or {}
 
-    def post(self, url, json=None, data=None, headers=None):
+    def post(self, url, json=None, data=None, headers=None, skip_auto_headers=None):
         self.calls.append(("POST", url, json, headers))
         return _FakeResponse(self._auth_status, self._auth_payload)
 
@@ -383,26 +409,31 @@ from nexecur_api_maprotection import (  # noqa: E402
     FIREBASE_CONFIG_PATH,
     _gcm_checkin_request,
     _parse_checkin_response,
+    async_mint_fcm_token,
 )
 
 
-async def test_register_push_posts_firebase_config():
+async def test_register_push_posts_phone_id_as_firebase_id():
+    # The identity is the native token (= phoneId), so /firebase/config confirms
+    # exactly that id, not a separately stored one.
     session = _FakeSession(request_payload=None)
     client = _authed_client(session)
-    client._fcm_credentials = {"token": "fid:APA91bTOKEN"}
     await client.async_register_push()
     method, url, body, headers, _ = session.calls[-1]
     assert method == "POST"
     assert url.endswith(FIREBASE_CONFIG_PATH)
-    assert body == {"firebaseId": "fid:APA91bTOKEN", "os": FCM_OS}
+    assert body == {"firebaseId": "phone123", "os": FCM_OS}
     assert headers["telId"] == "phone123"
 
 
-async def test_register_push_noop_without_token():
-    session = _FakeSession(request_payload=None)
-    client = _authed_client(session)
-    await client.async_register_push()
-    assert session.calls == []
+async def test_mint_fcm_token_returns_none_on_google_error():
+    class _GoogleDown:
+        closed = False
+
+        def post(self, url, data=None, json=None, headers=None):
+            return _FakeResponse(500, None)
+
+    assert await async_mint_fcm_token(_GoogleDown()) is None
 
 
 def test_checkin_response_parser_round_trip():
@@ -425,8 +456,12 @@ def test_checkin_response_parser_round_trip():
     assert security_token == 1190786897241537295
 
 
-def test_checkin_request_is_deterministic_bytes():
-    # Encodes without error and carries the static version marker (field 14 = 3).
+def test_checkin_request_is_android_bytes():
+    # Encodes without error and poses as an Android device (Chrome-type check-in
+    # makes register3 answer PHONE_REGISTRATION_ERROR).
     payload = _gcm_checkin_request()
     assert isinstance(payload, bytes) and len(payload) > 10
-    assert b"94.0.4606.51" in payload
+    assert b"Pixel 8" in payload
+    assert b"Europe/Paris" in payload
+    # No longer the old Chrome-browser check-in.
+    assert b"94.0.4606.51" not in payload

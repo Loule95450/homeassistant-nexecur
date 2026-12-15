@@ -54,6 +54,10 @@ _LOGGER = logging.getLogger(__name__)
 
 TOKEN_URL = "https://sso.xiotnxc.com/auth/realms/nx-realm/protocol/openid-connect/token"
 API_BASE_URL = "https://web.maprotectionmaison.fr"
+# The version-compatibility check lives on a different host and carries no bearer.
+FRONT_BASE_URL = "https://front.maprotectionmaison.fr"
+VERSION_COMPAT_PATH = "/version/compatibility"
+FRONT_TYPE = "CLIENT_ANDROID"
 CLIENT_ID = "nx-api"
 # Fixed secret of the confidential "nx-api" client, shipped in the iOS and
 # Android apps. Required: Keycloak rejects the token request without it.
@@ -101,18 +105,32 @@ RESOLUTION_SD = "standardDefinition"
 # {phoneId, modele, phoneName}; the 200/201 body carries {numTel}.
 PHONE_AUTH_PATH = "/phone-authorization/ask-authorization"
 
-# Push-token registration. The apps post an FCM token right after every login;
-# the backend drops the authorization of any device that has none in its nightly
-# cleanup, which is what makes the integration go unavailable around 04:00.
-# Obtaining a real token needs no extra dependency: the GCM check-in is the only
-# protobuf step and is encoded by hand (_gcm_checkin_request); everything else is
-# plain HTTP. Firebase project "ma-protection" (Android app, from the 18.1.0 build).
+# Device identity = a native-Android FCM token. Every real Android install sends
+# the SAME token as the telId header, as ?phoneId= and as /firebase/config
+# firebaseId; the backend prunes, in a nightly ~04:00 cleanup, any device whose
+# record is not a coherent Android one (a web token or a mismatched id is dropped,
+# which is what made the integration go unavailable around 04:00). So this client
+# mints a native token (async_mint_fcm_token) and uses it everywhere. Minting
+# needs no extra dependency: an Android GCM check-in (the lone protobuf step,
+# encoded by hand), a Firebase installation, then register3, all plain HTTP.
+# Values below are the Android "ma-protection" app (18.1.0 build), read from the
+# APK; the API key and signing-cert SHA-1 are public client identifiers.
 FIREBASE_CONFIG_PATH = "/firebase/config"
 FCM_OS = "android"
 FCM_PROJECT_ID = "ma-protection"
 FCM_APP_ID = "1:288653207464:android:a010fce46b22a4d1"
 FCM_API_KEY = "AIzaSyBugfSebboPpB0BGo6UlSc4QlZWBE9AvTs"
-FCM_SDK_VERSION = "w:0.6.6"
+FCM_SENDER = "288653207464"
+FCM_PACKAGE = "fr.creditagricole.cats.maprotection.ca"
+FCM_CERT_SHA1 = "57335D6294732337E114D8BD8475BC9D747C3FF0"
+FCM_FIS_SDK_VERSION = "a:19.1.0"
+FCM_CLIV = "fcm-25.0.2"
+FCM_APP_VER = "18100000"
+FCM_APP_VER_NAME = "18.1.0"
+FCM_TARGET_SDK = "36"
+# Plausible Play Services build and Android version; Google does not enforce them.
+FCM_GMSV = "244738035"
+FCM_OSV = "34"
 GCM_CHECKIN_URL = "https://android.clients.google.com/checkin"
 GCM_REGISTER_URL = "https://android.clients.google.com/c2dm/register3"
 FCM_INSTALL_URL = (
@@ -120,17 +138,11 @@ FCM_INSTALL_URL = (
     + FCM_PROJECT_ID
     + "/installations"
 )
-FCM_REGISTER_URL = (
-    "https://fcmregistrations.googleapis.com/v1/projects/"
-    + FCM_PROJECT_ID
-    + "/registrations"
-)
-FCM_SEND_PREFIX = "https://fcm.googleapis.com/fcm/send/"
-# Public VAPID key every web/Chrome GCM registration uses (urlsafe-b64, fixed).
-GCM_SENDER_KEY_B64 = (
-    "BDOU99-h67HcA6JeFXHbSNMu7e2yNNu3RzoM"
-    "j8TM4W88jITfq7ZmPvIM1Iv-4_l2LxQcYwhqby2xGpWwzjfAnG4"
-)
+GCM_USER_AGENT = "Android-GCM/1.5"
+# User-Agent the Android app (okhttp) sends on every backend call.
+HTTP_USER_AGENT = "okhttp/4.12.0"
+# Device model reported to the backend (ask-authorization "modele").
+DEVICE_MODELE = "Pixel 8"
 
 
 class NexecurDeviceNotAuthorizedError(NexecurError):
@@ -177,16 +189,42 @@ def _pb_int(field: int, value: int) -> bytes:
 
 
 def _gcm_checkin_request() -> bytes:
-    """Build the (near-static) GCM check-in request as raw protobuf bytes.
+    """Build an Android-device GCM check-in request as raw protobuf bytes.
 
-    Mirrors a Chrome-browser check-in: AndroidCheckinRequest{ checkin=
-    AndroidCheckinProto{ type=DEVICE_CHROME_BROWSER, chrome_build=
-    ChromeBuildProto{ platform=LINUX, version, channel=STABLE } }, version=3 }.
+    AndroidCheckinRequest{ id(2)=0, digest(3), checkin(4)=AndroidCheckinProto{
+    build(1)=AndroidBuildProto{...}, lastCheckinMsec(2)=0, userNumber(9)=0 },
+    locale(6), loggingId(7), timeZone(12), securityToken(13)=0, version(14)=3,
+    fragment(20)=0 }. A Chrome-browser check-in makes register3 answer
+    PHONE_REGISTRATION_ERROR for an Android app, so this poses as a real device.
     Hand-encoded to avoid pulling in the protobuf dependency for one message.
     """
-    chrome = _pb_int(1, 3) + _pb_len(2, b"94.0.4606.51") + _pb_int(3, 1)
-    checkin = _pb_int(12, 3) + _pb_len(13, chrome)
-    return _pb_len(4, checkin) + _pb_int(14, 3) + _pb_int(22, 0)
+    import struct
+    import time
+
+    build = (
+        _pb_len(1, b"google/shiba/shiba:14/UQ1A.240205.004/11269751:user/release-keys")
+        + _pb_len(2, b"shiba")
+        + _pb_len(3, b"google")
+        + _pb_len(6, b"android-google")
+        + _pb_int(7, int(time.time()) - 86400 * 200)
+        + _pb_len(9, b"shiba")
+        + _pb_int(10, int(FCM_OSV))
+        + _pb_len(11, b"Pixel 8")
+        + _pb_len(12, b"Google")
+        + _pb_len(13, b"shiba")
+    )
+    return (
+        _pb_int(2, 0)
+        + _pb_len(3, b"1-929a0dca0eee55513280171a8585da7dcd3700f8")
+        + _pb_len(4, _pb_len(1, build) + _pb_int(2, 0) + _pb_int(9, 0))
+        + _pb_len(6, b"fr_FR")
+        + _pb_int(7, int.from_bytes(os.urandom(7), "big"))
+        + _pb_len(12, b"Europe/Paris")
+        + _pb_varint((13 << 3) | 1)
+        + struct.pack("<Q", 0)
+        + _pb_int(14, 3)
+        + _pb_int(20, 0)
+    )
 
 
 def _parse_checkin_response(data: bytes):
@@ -240,22 +278,124 @@ def _parse_checkin_response(data: bytes):
     return android_id, security_token
 
 
-def _fcm_generate_keys() -> Dict[str, str]:
-    """Generate the ECDH P-256 key pair a web push registration needs."""
+async def async_mint_fcm_token(session: ClientSession) -> Optional[Dict[str, Any]]:
+    """Mint a native-Android FCM token. Talks to Google only, never the backend.
+
+    Returns ``{"token", "fid", "android_id", "security_token"}`` or None on
+    failure. ``token`` is ``<fid>:APA91b...`` and becomes this install's identity
+    (phoneId / telId / firebaseId). The register3 call is the same bundle the
+    Firebase SDK hands to Play Services, so Google issues a real device token
+    rather than a web one. Needs no extra dependency: aiohttp plus stdlib.
+    """
+    import hashlib
     from base64 import urlsafe_b64encode
 
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric import ec
-
-    private_key = ec.generate_private_key(ec.SECP256R1())
-    public = private_key.public_key().public_bytes(
-        serialization.Encoding.DER,
-        serialization.PublicFormat.SubjectPublicKeyInfo,
-    )
-    # The last 65 bytes are the raw uncompressed point (strip the DER header).
+    try:
+        async with asyncio.timeout(REQUEST_TIMEOUT):
+            # 1. Android check-in -> android_id / security_token.
+            async with session.post(
+                GCM_CHECKIN_URL,
+                data=_gcm_checkin_request(),
+                headers={
+                    "Content-Type": "application/x-protobuf",
+                    "User-Agent": GCM_USER_AGENT,
+                },
+            ) as resp:
+                if resp.status != 200:
+                    _LOGGER.debug("Ma Protection FCM check-in HTTP %s", resp.status)
+                    return None
+                android_id, security_token = _parse_checkin_response(
+                    await resp.read()
+                )
+            if not android_id or not security_token:
+                _LOGGER.debug("Ma Protection FCM check-in returned no id")
+                return None
+            # 2. Firebase installation (Android) -> FID + short-lived auth token.
+            raw = bytearray(os.urandom(17))
+            raw[0] = 0x70 | (raw[0] & 0x0F)  # FID header nibble 0b0111
+            fid = urlsafe_b64encode(bytes(raw)).decode("ascii")[:22]
+            async with session.post(
+                FCM_INSTALL_URL,
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "X-Android-Package": FCM_PACKAGE,
+                    "X-Android-Cert": FCM_CERT_SHA1,
+                    "x-goog-api-key": FCM_API_KEY,
+                },
+                json={
+                    "fid": fid,
+                    "appId": FCM_APP_ID,
+                    "authVersion": "FIS_v2",
+                    "sdkVersion": FCM_FIS_SDK_VERSION,
+                },
+            ) as resp:
+                if resp.status != 200:
+                    _LOGGER.debug("Ma Protection FCM install HTTP %s", resp.status)
+                    return None
+                install = await resp.json(content_type=None)
+            inst = install or {}
+            fid = inst.get("fid") or fid
+            fis_auth = ((inst.get("authToken")) or {}).get("token")
+            if not fis_auth:
+                _LOGGER.debug("Ma Protection FCM install returned no auth token")
+                return None
+            # 3. register3 the Android-SDK way -> native <fid>:APA91b... token.
+            name_hash = (
+                urlsafe_b64encode(hashlib.sha1(b"[DEFAULT]").digest())
+                .decode("ascii")
+                .rstrip("=")
+            )
+            form = {
+                "X-subtype": FCM_SENDER,
+                "sender": FCM_SENDER,
+                "X-scope": "*",
+                "X-gmp_app_id": FCM_APP_ID,
+                "X-gmsv": FCM_GMSV,
+                "X-osv": FCM_OSV,
+                "X-app_ver": FCM_APP_VER,
+                "X-app_ver_name": FCM_APP_VER_NAME,
+                "X-firebase-app-name-hash": name_hash,
+                "X-Goog-Firebase-Installations-Auth": fis_auth,
+                "X-appid": fid,
+                "X-cliv": FCM_CLIV,
+                "app": FCM_PACKAGE,
+                "cert": FCM_CERT_SHA1.lower(),
+                "device": str(android_id),
+                "app_ver": FCM_APP_VER,
+                "gcm_ver": FCM_GMSV,
+                "target_ver": FCM_TARGET_SDK,
+            }
+            async with session.post(
+                GCM_REGISTER_URL,
+                headers={
+                    "Authorization": f"AidLogin {android_id}:{security_token}",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "User-Agent": GCM_USER_AGENT,
+                },
+                data=form,
+            ) as resp:
+                text = (await resp.text()).strip()
+            if not text.startswith("token="):
+                _LOGGER.debug("Ma Protection GCM register failed: %s", text[:100])
+                return None
+            token = text.split("=", 1)[1]
+    except (
+        TimeoutError,
+        ClientError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+    ) as err:
+        _LOGGER.debug("Ma Protection FCM mint failed: %s", err)
+        return None
+    _LOGGER.debug("Ma Protection native FCM token obtained")
     return {
-        "public": urlsafe_b64encode(public[26:]).decode("ascii"),
-        "secret": urlsafe_b64encode(os.urandom(16)).decode("ascii"),
+        "token": token,
+        "fid": fid,
+        "android_id": str(android_id),
+        "security_token": str(security_token),
     }
 
 
@@ -371,7 +511,10 @@ class NexecurMaProtectionClient:
                 async with session.post(
                     TOKEN_URL,
                     data=data,
-                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    headers={
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "User-Agent": HTTP_USER_AGENT,
+                    },
                 ) as resp:
                     if resp.status in (400, 401, 403):
                         # Credentials, client or refresh token rejected. Read
@@ -425,17 +568,16 @@ class NexecurMaProtectionClient:
 
     # --- REST helpers -----------------------------------------------------
     def _headers(self) -> Dict[str, str]:
+        # The Android app's interceptor (C5/g.java) adds only these three headers;
+        # anything else marks the record as a non-native client. telId is the
+        # device identity (= phoneId = the native FCM token). okhttp's own
+        # User-Agent and gzip-only Accept-Encoding complete the match.
         return {
             "Authorization": f"Bearer {self._access_token}",
             "branding": BRANDING,
-            # The apps identify the device with telId (= phoneId) on every call.
             "telId": self._phone_id,
-            "phoneId": self._phone_id,
-            "platform": "CLIENT_IOS",
-            "device_model": self._device_name,
-            "appVersion": "18.1.0",
-            "os_version": "HomeAssistant",
-            "Accept-Language": "fr",
+            "User-Agent": HTTP_USER_AGENT,
+            "Accept-Encoding": "gzip",
         }
 
     async def _request(
@@ -444,17 +586,31 @@ class NexecurMaProtectionClient:
         path: str,
         json: Optional[Any] = None,
         params: Optional[Dict[str, str]] = None,
+        query: Optional[str] = None,
     ) -> Any:
         await self._ensure_token()
         session = await self._session_ensure()
-        url = API_BASE_URL + path
+        if query is not None:
+            # Pre-encoded query (the app sends ":" in phoneId as %3A, which yarl
+            # would otherwise leave literal); encoded=True keeps it byte-for-byte.
+            from yarl import URL
+
+            url = URL(API_BASE_URL + path + "?" + query, encoded=True)
+        else:
+            url = API_BASE_URL + path
         headers = self._headers()
         if json is not None:
-            headers["Content-Type"] = "application/json"
+            headers["Content-Type"] = "application/json; charset=UTF-8"
         try:
             async with asyncio.timeout(REQUEST_TIMEOUT):
                 async with session.request(
-                    method, url, json=json, params=params, headers=headers
+                    method,
+                    url,
+                    json=json,
+                    params=params,
+                    headers=headers,
+                    # okhttp sends no Accept header; drop aiohttp's default "*/*".
+                    skip_auto_headers=["Accept"],
                 ) as resp:
                     if resp.status in (401, 403):
                         # Either the token went stale (re-auth next call) or the
@@ -490,9 +646,12 @@ class NexecurMaProtectionClient:
     async def async_get_sites(self) -> List[Dict[str, Any]]:
         """Return the sites the account can access."""
         # The app passes phoneId as a query param here (not just the header);
-        # the backend filters the site list by it.
+        # the backend filters the site list by it. The native token contains ":",
+        # which the app percent-encodes, so send it pre-encoded (%3A) to match.
+        from urllib.parse import quote
+
         data = await self._request(
-            "GET", "/sites", params={"phoneId": self._phone_id}
+            "GET", "/sites", query="phoneId=" + quote(self._phone_id, safe="")
         )
         return data if isinstance(data, list) else []
 
@@ -618,14 +777,17 @@ class NexecurMaProtectionClient:
         url = API_BASE_URL + PHONE_AUTH_PATH
         body = {
             "phoneId": self._phone_id,
-            "modele": self._device_name,
+            # The app sends a device model here, not the user-facing name.
+            "modele": DEVICE_MODELE,
             "phoneName": self._device_name,
         }
         headers = self._headers()
-        headers["Content-Type"] = "application/json"
+        headers["Content-Type"] = "application/json; charset=UTF-8"
         try:
             async with asyncio.timeout(REQUEST_TIMEOUT):
-                async with session.post(url, json=body, headers=headers) as resp:
+                async with session.post(
+                    url, json=body, headers=headers, skip_auto_headers=["Accept"]
+                ) as resp:
                     if resp.status == 204:
                         return
                     if resp.status in (200, 201):
@@ -653,139 +815,51 @@ class NexecurMaProtectionClient:
                 "Connection failed while authorizing device"
             ) from err
 
-    async def async_obtain_fcm_credentials(self) -> Optional[Dict[str, Any]]:
-        """Register with Google FCM and return credentials, or None on failure.
-
-        Best effort: the push channel itself is never used, only its existence
-        stops the backend from purging this device. Obtains a real FCM token
-        with no extra dependency -- a GCM check-in (the lone protobuf step),
-        then the register3 / installation / registration REST calls. Uses the
-        shared session; a Google outage returns None rather than raising.
-        """
-        import json
-        import secrets
-        import uuid
-        from base64 import b64encode
-
-        try:
-            session = await self._session_ensure()
-            # One budget for the whole exchange: a slow/unreachable Google must
-            # not stretch setup to four separate timeouts.
-            async with asyncio.timeout(REQUEST_TIMEOUT):
-                # 1. GCM check-in -> android_id / security_token.
-                async with session.post(
-                    GCM_CHECKIN_URL,
-                    data=_gcm_checkin_request(),
-                    headers={"Content-Type": "application/x-protobuf"},
-                ) as resp:
-                    if resp.status != 200:
-                        _LOGGER.debug("Ma Protection FCM check-in HTTP %s", resp.status)
-                        return None
-                    android_id, security_token = _parse_checkin_response(
-                        await resp.read()
-                    )
-                if not android_id or not security_token:
-                    _LOGGER.debug("Ma Protection FCM check-in returned no id")
-                    return None
-                # 2. register3 -> GCM token.
-                gcm_app_id = f"wp:receiver.push.com#{uuid.uuid4()}"
-                async with session.post(
-                    GCM_REGISTER_URL,
-                    headers={
-                        "Authorization": f"AidLogin {android_id}:{security_token}",
-                        "Content-Type": "application/x-www-form-urlencoded",
-                    },
-                    data={
-                        "app": "org.chromium.linux",
-                        "X-subtype": gcm_app_id,
-                        "device": str(android_id),
-                        "sender": GCM_SENDER_KEY_B64,
-                    },
-                ) as resp:
-                    text = await resp.text()
-                if "Error" in text or "=" not in text:
-                    _LOGGER.debug("Ma Protection GCM register failed: %s", text[:100])
-                    return None
-                gcm_token = text.split("=", 1)[1].strip()
-                # 3. Firebase installation -> short-lived auth token.
-                fid = bytearray(secrets.token_bytes(17))
-                fid[0] = 0x70 + (fid[0] % 0x10)  # FID header nibble 0b0111
-                heartbeat = b64encode(
-                    json.dumps({"heartbeats": [], "version": 2}).encode()
-                ).decode()
-                async with session.post(
-                    FCM_INSTALL_URL,
-                    headers={
-                        "x-firebase-client": heartbeat,
-                        "x-goog-api-key": FCM_API_KEY,
-                    },
-                    json={
-                        "appId": FCM_APP_ID,
-                        "authVersion": "FIS_v2",
-                        "fid": b64encode(fid).decode(),
-                        "sdkVersion": FCM_SDK_VERSION,
-                    },
-                ) as resp:
-                    if resp.status != 200:
-                        _LOGGER.debug(
-                            "Ma Protection FCM install HTTP %s", resp.status
-                        )
-                        return None
-                    install = await resp.json(content_type=None)
-                install_auth = ((install or {}).get("authToken") or {}).get("token")
-                if not install_auth:
-                    _LOGGER.debug("Ma Protection FCM install returned no token")
-                    return None
-                # 4. FCM registration -> the APA91b token the backend wants.
-                keys = _fcm_generate_keys()
-                async with session.post(
-                    FCM_REGISTER_URL,
-                    headers={
-                        "x-goog-api-key": FCM_API_KEY,
-                        "x-goog-firebase-installations-auth": install_auth,
-                    },
-                    json={
-                        "web": {
-                            "applicationPubKey": None,
-                            "auth": keys["secret"],
-                            "endpoint": FCM_SEND_PREFIX + gcm_token,
-                            "p256dh": keys["public"],
-                        }
-                    },
-                ) as resp:
-                    if resp.status != 200:
-                        _LOGGER.debug(
-                            "Ma Protection FCM register HTTP %s", resp.status
-                        )
-                        return None
-                    registration = await resp.json(content_type=None)
-            token = (registration or {}).get("token")
-            if not token:
-                _LOGGER.debug("Ma Protection FCM register returned no token")
-                return None
-            _LOGGER.debug("Ma Protection FCM token obtained")
-            self._fcm_credentials = {"token": token}
-            return self._fcm_credentials
-        except Exception as err:  # noqa: BLE001 - best effort; push is unused
-            _LOGGER.debug("Ma Protection FCM registration failed: %s", err)
-            return None
-
     async def async_register_push(self) -> None:
-        """Attach the FCM token to this device (telId), the way the apps do.
+        """Register this device's push token the way the Android app does.
 
-        No-op when no token has been obtained yet.
+        The identity already IS the native FCM token (phoneId == telId ==
+        firebaseId), so this just confirms it on ``/firebase/config``, matching
+        the call the app makes after login.
         """
-        token = (self._fcm_credentials or {}).get("token")
-        if not token:
-            return
         await self._request(
-            "POST", FIREBASE_CONFIG_PATH, json={"firebaseId": token, "os": FCM_OS}
+            "POST",
+            FIREBASE_CONFIG_PATH,
+            json={"firebaseId": self._phone_id, "os": FCM_OS},
         )
         _LOGGER.debug("Ma Protection push token registered")
+
+    async def async_check_version(self) -> None:
+        """Run the app's version-compatibility check (front host, no bearer).
+
+        Best effort and purely for request parity with the app: a failure is
+        logged and ignored. Carries branding + telId but no Authorization.
+        """
+        session = await self._session_ensure()
+        headers = {
+            "branding": BRANDING,
+            "telId": self._phone_id,
+            "User-Agent": HTTP_USER_AGENT,
+            "Accept-Encoding": "gzip",
+            "Content-Type": "application/json; charset=UTF-8",
+        }
+        body = {"frontVersion": FCM_APP_VER_NAME, "frontType": FRONT_TYPE}
+        try:
+            async with asyncio.timeout(REQUEST_TIMEOUT):
+                async with session.post(
+                    FRONT_BASE_URL + VERSION_COMPAT_PATH,
+                    json=body,
+                    headers=headers,
+                    skip_auto_headers=["Accept"],
+                ) as resp:
+                    resp.release()
+        except (TimeoutError, ClientError) as err:
+            _LOGGER.debug("Ma Protection version check failed: %s", err)
 
 
 __all__ = [
     "NexecurMaProtectionClient",
+    "async_mint_fcm_token",
     "NexecurError",
     "NexecurDeviceNotAuthorizedError",
     "NexecurEmptySiteListError",

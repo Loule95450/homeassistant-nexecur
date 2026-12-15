@@ -210,6 +210,12 @@ cycle, ou rechargez l'intégration.
 Le détail de chaque version est sur la page
 [Releases](https://github.com/Loule95450/homeassistant-nexecur/releases).
 
+- **5.1.8** — Ma Protection Maison : l'intégration se présente désormais au
+  service exactement comme l'application Android (même identifiant d'appareil et
+  mêmes requêtes), pour que le compte continue de la reconnaître. Nouvelle
+  tentative pour supprimer la déconnexion de nuit (vers 4 h). La mise à jour
+  demande **une dernière autorisation par SMS** (l'identifiant d'appareil
+  change), puis plus rien à refaire.
 - **5.1.7** — Ma Protection Maison : l'intégration s'enregistre désormais
   auprès du service comme le fait l'application mobile, pour que l'appareil
   conserve son autorisation. Objectif : supprimer la déconnexion de nuit (vers
